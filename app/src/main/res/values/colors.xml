@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="antigravity_bg">#0A0A0D</color>
+    <color name="antigravity_surface">#111115</color>
+    <color name="antigravity_accent">#3B82F6</color>
+    <color name="antigravity_text">#F3F3F5</color>
+    <color name="antigravity_muted">#9B9BA6</color>
+</resources>

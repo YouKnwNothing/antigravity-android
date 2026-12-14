@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.AntigravityBrowser" parent="Theme.AppCompat.NoActionBar">
+        <item name="windowActionBar">false</item>
+        <item name="windowNoTitle">true</item>
+        <item name="colorPrimary">@color/antigravity_surface</item>
+        <item name="colorPrimaryDark">@color/antigravity_bg</item>
+        <item name="colorAccent">@color/antigravity_accent</item>
+        <item name="android:windowBackground">@color/antigravity_bg</item>
+        <item name="android:colorBackground">@color/antigravity_bg</item>
+        <item name="android:statusBarColor">@color/antigravity_bg</item>
+        <item name="android:navigationBarColor">@color/antigravity_bg</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+        <item name="android:enforceNavigationBarContrast">false</item>
+        <item name="android:enforceStatusBarContrast">false</item>
+    </style>
+</resources>

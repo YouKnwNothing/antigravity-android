@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <cache-path
+        name="ag_uploads"
+        path="ag_uploads/" />
+    <cache-path
+        name="ag_downloads_cache"
+        path="ag_downloads/" />
+    <external-files-path
+        name="ag_downloads"
+        path="Download/" />
+</paths>

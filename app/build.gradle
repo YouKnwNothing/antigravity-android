@@ -1,0 +1,98 @@
+plugins {
+    id 'com.android.application'
+}
+
+def keystoreProps = new Properties()
+def keystorePropsFile = rootProject.file('keystore.properties')
+if (keystorePropsFile.exists()) {
+    keystorePropsFile.withInputStream { keystoreProps.load(it) }
+}
+
+def resolveSigningProp = { String propKey, String envKey ->
+    def fromFile = keystoreProps.getProperty(propKey)?.trim()
+    if (fromFile) return fromFile
+    def fromEnv = System.getenv(envKey)?.trim()
+    return fromEnv ?: ''
+}
+
+def releaseStoreFilePath = resolveSigningProp('storeFile', 'ANTIGRAVITY_STORE_FILE')
+def releaseStorePassword = resolveSigningProp('storePassword', 'ANTIGRAVITY_STORE_PASSWORD')
+def releaseKeyAlias = resolveSigningProp('keyAlias', 'ANTIGRAVITY_KEY_ALIAS')
+def releaseKeyPassword = resolveSigningProp('keyPassword', 'ANTIGRAVITY_KEY_PASSWORD')
+def rawSignerSha256 = resolveSigningProp('signerSha256', 'ANTIGRAVITY_SIGNER_SHA256')
+    .replace(':', '')
+    .toLowerCase(java.util.Locale.US)
+def expectedSignerSha256 = (rawSignerSha256 ==~ /^[0-9a-f]{64}$/) ? rawSignerSha256 : ''
+
+def releaseKeystoreFile = releaseStoreFilePath ? file(releaseStoreFilePath) : null
+def hasReleaseSigning = releaseKeystoreFile != null &&
+    releaseKeystoreFile.exists() &&
+    !releaseStorePassword.isEmpty() &&
+    !releaseKeyAlias.isEmpty() &&
+    !releaseKeyPassword.isEmpty()
+
+android {
+    namespace 'com.antigravity.browser'
+    compileSdk 36
+
+    defaultConfig {
+        applicationId 'com.antigravity.app'
+        minSdk 26
+        targetSdk 36
+        versionCode 2
+        versionName '1.3.2'
+    }
+
+    buildFeatures {
+        buildConfig true
+    }
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            release {
+                storeFile releaseKeystoreFile
+                storePassword releaseStorePassword
+                keyAlias releaseKeyAlias
+                keyPassword releaseKeyPassword
+                enableV1Signing true
+                enableV2Signing true
+                enableV3Signing true
+            }
+        }
+    }
+
+    buildTypes {
+        debug {
+            minifyEnabled false
+            buildConfigField 'String', 'EXPECTED_SIGNER_SHA256', '""'
+        }
+        release {
+            minifyEnabled true
+            shrinkResources true
+            debuggable false
+            buildConfigField 'String', 'EXPECTED_SIGNER_SHA256', "\"${hasReleaseSigning ? expectedSignerSha256 : ''}\""
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            if (hasReleaseSigning) {
+                signingConfig signingConfigs.release
+            }
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_21
+        targetCompatibility JavaVersion.VERSION_21
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = false
+        }
+    }
+}
+
+dependencies {
+    implementation 'androidx.appcompat:appcompat:1.7.0'
+    implementation 'androidx.biometric:biometric:1.1.0'
+    implementation 'androidx.core:core:1.15.0'
+    implementation 'org.mozilla.geckoview:geckoview-arm64-v8a:153.0.20260810162159'
+}

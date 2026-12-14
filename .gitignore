@@ -1,0 +1,29 @@
+# Signing keys, certificates & local secrets
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.pem
+*.key
+keystore.properties
+local.properties
+
+# Compiled Android packages
+*.apk
+*.aab
+*.apks
+
+# Gradle & Android build artifacts
+.gradle/
+build/
+app/build/
+captures/
+.cxx/
+.externalNativeBuild/
+
+# IDE & OS metadata
+.idea/
+*.iml
+.vscode/
+.DS_Store
+Thumbs.db
