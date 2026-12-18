@@ -32,7 +32,7 @@ A focused, privacy-hardened, zero-chrome Android wrapper powered by unmodified *
 - **Full-Screen Zero-Chrome Experience**: Edge-to-edge dark theme (`#0A0A0D`), `DISPLAY_MODE_STANDALONE`, zero URL bar, and zero white launch/recovery flashes (`coverUntilFirstPaint`).
 - **Keyboard-Above-Composer IME Layout**: Unified `WindowInsetsCompat.Type.ime()` + cutout handling across Android 8–16 without 120Hz surface flicker.
 - **Smart Swipe-Back Navigation**: Exits fullscreen media or OAuth popups first, navigates within Antigravity, never drops you back into a Google Login redirect loop, and cleanly minimizes to Home while keeping your live session in memory.
-- **Fast Non-Freezing Uploads**: Off-UI-thread streaming for local photos, cloud photos/Drive files, multi-file selection, Android 13+ Photo Picker, camera photo/video capture, and `webkitdirectory` folder uploads.
+- **Native "Attach to Antigravity" Picker & Fast Non-Freezing Uploads**: Dark native bottom sheet offering **Photos & Videos** (Android Photo Picker on API 33+ and backported API 30–32), **Take Photo**, **Record Video**, and **Files & Drive**, with automatic Samsung/Android HEIC/HEIF-to-JPEG transcoding, Google Drive virtual document export (`openTypedAssetFileDescriptor`), magic-byte MIME detection, off-UI-thread streaming, and `webkitdirectory` folder uploads.
 - **Voice Mode & Media**: Full `onMediaPermissionRequest` support for microphone (`RECORD_AUDIO`) and camera (`CAMERA`), plus trusted autoplay audio playback.
 - **Google Passkeys & FIDO2 Security Keys**: Full `GeckoRuntime.ActivityDelegate` wiring for WebAuthn / FIDO2 sign-in sheets.
 - **Authenticated & Client-Side Downloads**: Streams `https://` (with live GeckoView Google session cookies), `blob:`, and `data:` downloads directly into `MediaStore.Downloads` (API 29+) or private Downloads + `FileProvider` (API 26–28), plus long-press **Save image** for both `https://` and `data:` images.
@@ -63,10 +63,10 @@ Every permission declared in [`app/src/main/AndroidManifest.xml`](app/src/main/A
 
 Before installing a release APK from GitHub Releases, verify both its file hash and its cryptographic signing certificate:
 
-- **Latest Release File**: `Antigravity-App-v1.3.2-release.apk` (`com.antigravity.app`, `versionCode 2`, `183.14 MB` / `192,035,950` bytes)
+- **Latest Release File**: `Antigravity-App-v1.3.3-release.apk` (`com.antigravity.app`, `versionCode 3`, `183.15 MB` / `192,043,238` bytes)
 - **Expected APK SHA-256**:
   ```text
-  7460380ad0100522e7afa82b81d7df77d8ee4eedcb166cff26ef845ec90cf17d
+  8200637c2b9f01477ac958b1bd6ca2948a0d06a024c88a287a23ec4396fdfe01
   ```
 - **Expected Signing Certificate SHA-256** (RSA-4096, v1+v2+v3):
   ```text
@@ -77,18 +77,18 @@ Before installing a release APK from GitHub Releases, verify both its file hash 
 
 **macOS / Linux:**
 ```bash
-sha256sum Antigravity-App-v1.3.2-release.apk
+sha256sum Antigravity-App-v1.3.3-release.apk
 ```
 
 **Windows (PowerShell):**
 ```powershell
-Get-FileHash Antigravity-App-v1.3.2-release.apk -Algorithm SHA256
+Get-FileHash Antigravity-App-v1.3.3-release.apk -Algorithm SHA256
 ```
 
 ### Verify Cryptographic Signature
 
 ```bash
-apksigner verify --verbose --print-certs Antigravity-App-v1.3.2-release.apk
+apksigner verify --verbose --print-certs Antigravity-App-v1.3.3-release.apk
 ```
 
 Confirm `Verifies`, `Number of signers: 1`, and that `Signer #1 certificate SHA-256 digest` matches `a776bfa29c7cb0ac9ae4e0e7bd374cf734985235c0546443cfcfbd7e384184ef`.

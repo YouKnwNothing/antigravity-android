@@ -15,9 +15,13 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.content.res.AssetFileDescriptor;
 import android.database.Cursor;
+import android.graphics.Bitmap;
 import android.graphics.Color;
+import android.graphics.ImageDecoder;
 import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -25,12 +29,14 @@ import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.os.ext.SdkExtensions;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.text.InputType;
 import android.util.Base64;
 import android.util.Base64InputStream;
 import android.util.Log;
+import android.view.Gravity;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
@@ -53,6 +59,7 @@ import androidx.activity.result.IntentSenderRequest;
 import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
+import androidx.annotation.RequiresApi;
 import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.biometric.BiometricPrompt;
@@ -76,6 +83,7 @@ import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Calendar;
+import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -100,12 +108,17 @@ public class MainActivity extends AppCompatActivity {
     private static final String APP_PREFS = "ag_app_prefs";
     private static final String PREF_NOTIF_PERM_REQUESTED = "notif_perm_requested";
     private static final String BIOMETRIC_FRAGMENT_TAG = "androidx.biometric.BiometricFragment";
+    private static final String ACTION_PICK_IMAGES_COMPAT = "android.provider.action.PICK_IMAGES";
+    private static final String EXTRA_PICK_IMAGES_MAX_COMPAT = "android.provider.extra.PICK_IMAGES_MAX";
     private static final long RELOCK_TIMEOUT_MS = 60_000L;
     private static final long ATTACHING_PILL_DELAY_MS = 150L;
     private static final long STRANDED_FLOW_CLEANUP_DELAY_MS = 600L;
+    private static final long POST_UPLOAD_FOCUS_DELAY_MS = 80L;
     private static final long MAX_DATA_URI_BYTES = 100L * 1024L * 1024L;
     private static final int MAX_PHOTO_PICKER_ITEMS = 50;
     private static final int MAX_CONTEXT_TITLE_CHARS = 80;
+    private static final int MAX_HEIC_TRANSCODE_EDGE = 4096;
+    private static final int HEIC_JPEG_QUALITY = 92;
     private static final int BG_DARK_COLOR = Color.parseColor("#0A0A0D");
     private static final Pattern CD_FILENAME_STAR = Pattern.compile(
         "filename\\*\\s*=\\s*(?:UTF-8''|utf-8'')?\"?([^;\"]+)\"?",
@@ -120,15 +133,43 @@ public class MainActivity extends AppCompatActivity {
         @NonNull final Dialog dialog;
         @Nullable final GeckoSession.PromptDelegate.BasePrompt prompt;
         @Nullable final GeckoResult<GeckoSession.PromptDelegate.PromptResponse> result;
+        @Nullable final boolean[] suppressDismissCompletionFlag;
 
         ActivePromptHandle(
             @NonNull Dialog dialog,
             @Nullable GeckoSession.PromptDelegate.BasePrompt prompt,
-            @Nullable GeckoResult<GeckoSession.PromptDelegate.PromptResponse> result
+            @Nullable GeckoResult<GeckoSession.PromptDelegate.PromptResponse> result,
+            @Nullable boolean[] suppressDismissCompletionFlag
         ) {
             this.dialog = dialog;
             this.prompt = prompt;
             this.result = result;
+            this.suppressDismissCompletionFlag = suppressDismissCompletionFlag;
+        }
+    }
+
+    private static final class FileAcceptSpec {
+        final boolean acceptsAll;
+        final boolean acceptsImages;
+        final boolean acceptsVideos;
+        final boolean acceptsNonVisual;
+        final boolean hasUnresolvedEntry;
+        @NonNull final Set<String> resolvedMimes;
+
+        FileAcceptSpec(
+            boolean acceptsAll,
+            boolean acceptsImages,
+            boolean acceptsVideos,
+            boolean acceptsNonVisual,
+            boolean hasUnresolvedEntry,
+            @NonNull Set<String> resolvedMimes
+        ) {
+            this.acceptsAll = acceptsAll;
+            this.acceptsImages = acceptsImages;
+            this.acceptsVideos = acceptsVideos;
+            this.acceptsNonVisual = acceptsNonVisual;
+            this.hasUnresolvedEntry = hasUnresolvedEntry;
+            this.resolvedMimes = resolvedMimes;
         }
     }
 
@@ -394,7 +435,8 @@ public class MainActivity extends AppCompatActivity {
         cancelStrandedFlowCleanup();
 
         // Clear internal-flow relock suppression after returning from Gallery/Camera/Share/FIDO2/permission dialog.
-        // If user abandoned the child activity via Home and returned without an ActivityResult, recover cleanly!
+        // ONLY arm the 600ms stranded-flow timer when MainActivity has ACTUALLY paused once after launching the
+        // child activity (prevents killing chained camera launches that cold-start >600ms after CAMERA permission!).
         if (app.isInternalFlowActive()) {
             if (!app.hasPendingInternalActivity()) {
                 app.setInternalFlowActive(false);
@@ -402,13 +444,15 @@ public class MainActivity extends AppCompatActivity {
                 if (app.isUnlocked() && geckoView != null) {
                     geckoView.setVisibility(View.VISIBLE);
                 }
-            } else {
+            } else if (app.wasInternalActivityPausedOnce()) {
                 strandedFlowCleanupRunnable = () -> {
                     strandedFlowCleanupRunnable = null;
                     if (isFinishing() || isDestroyed() || isInMultiWindowMode() || !hasWindowFocus()) {
                         return;
                     }
-                    if (app.isInternalFlowActive() && app.hasPendingInternalActivity()) {
+                    if (app.isInternalFlowActive()
+                        && app.hasPendingInternalActivity()
+                        && app.wasInternalActivityPausedOnce()) {
                         long startedAt = app.getInternalFlowStartedAt();
                         dismissStrandedInternalFlows();
                         long effectiveRelockMs = app.isHardwareSealFailed() ? 0L : RELOCK_TIMEOUT_MS;
@@ -439,8 +483,11 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     protected void onPause() {
-        // Critical for translucent Activities (Photo Picker, Share Sheet, Runtime Permissions):
-        // they trigger onPause() without onStop(), so cancel the 600ms stranded-flow timer here!
+        // Record that the launched child activity actually took foreground focus (critical for chained
+        // CAMERA permission -> Samsung Camera launches!) and cancel any pending stranded-flow timer.
+        if (app != null && app.hasPendingInternalActivity()) {
+            app.markInternalActivityPaused();
+        }
         cancelStrandedFlowCleanup();
         super.onPause();
     }
@@ -971,8 +1018,7 @@ public class MainActivity extends AppCompatActivity {
         }
         GeckoResult<Intent> res = new GeckoResult<>();
         app.setPendingIntentSenderResult(res);
-        app.setInternalFlowActive(true);
-        app.setPendingInternalActivity(true);
+        app.markInternalActivityLaunched();
         try {
             IntentSenderRequest req = new IntentSenderRequest.Builder(pendingIntent.getIntentSender()).build();
             intentSenderLauncher.launch(req);
@@ -1105,7 +1151,8 @@ public class MainActivity extends AppCompatActivity {
                         captureFile.delete();
                     }
                     app.setPendingCaptureFile(null);
-                    launchStandardFilePicker(prompt, res);
+                    FileAcceptSpec spec = parseFileAcceptSpec(prompt);
+                    launchIntentCandidatesOrDismiss(buildDocumentPickerIntents(prompt, spec), prompt, res);
                 }
             }
         );
@@ -1161,38 +1208,51 @@ public class MainActivity extends AppCompatActivity {
                 }
 
                 final Context appContext = getApplicationContext();
+                Intent data = result.getData();
 
-                // Case 1: Camera photo/video capture with EXTRA_OUTPUT (data is typically null!)
+                // Case 1A: Camera photo/video capture with EXTRA_OUTPUT (data is typically null!)
                 if (captureFile != null && captureFile.exists() && captureFile.length() > 0L) {
                     final long uploadGen = app.nextUploadGeneration();
-                    final Uri capturedUri = Uri.fromFile(captureFile);
+                    scheduleAttachingPill(
+                        captureFile.getName().endsWith(".mp4") ? "Attaching video..." : "Attaching photo..."
+                    );
                     app.getUploadExecutor().execute(() -> {
-                        boolean failed = false;
-                        GeckoSession.PromptDelegate.PromptResponse response;
-                        try {
-                            response = prompt.confirm(appContext, capturedUri);
-                        } catch (Exception ex) {
-                            failed = true;
-                            Log.d(TAG, "Camera capture confirm error: " + ex.getMessage());
-                            response = !prompt.isComplete() ? prompt.dismiss() : null;
-                        }
-                        finishUploadOnMainThread(res, response, uploadGen, failed);
+                        File finalFile = maybeTranscodeHeicFile(captureFile, null, null);
+                        List<Uri> prepared = Collections.singletonList(Uri.fromFile(finalFile));
+                        completeFileUploadOnMainThread(prompt, res, prepared, uploadGen, 1);
                     });
                     return;
                 }
-                if (captureFile != null && captureFile.exists()) {
-                    //noinspection ResultOfMethodCallIgnored
-                    captureFile.delete();
+
+                // Case 1B: Camera app ignored EXTRA_OUTPUT and returned inline Bitmap extra ("data")
+                if (captureFile != null) {
+                    if (captureFile.exists()) {
+                        //noinspection ResultOfMethodCallIgnored
+                        captureFile.delete();
+                    }
+                    Bitmap inlineBitmap = extractInlineCameraBitmap(data);
+                    if (inlineBitmap != null) {
+                        final long uploadGen = app.nextUploadGeneration();
+                        scheduleAttachingPill("Attaching photo...");
+                        app.getUploadExecutor().execute(() -> {
+                            Uri savedUri = saveInlineBitmapToUploadCache(appContext, inlineBitmap);
+                            List<Uri> prepared = savedUri != null
+                                ? Collections.singletonList(savedUri)
+                                : Collections.emptyList();
+                            completeFileUploadOnMainThread(prompt, res, prepared, uploadGen, 1);
+                        });
+                        return;
+                    }
                 }
 
-                Intent data = result.getData();
                 if (data == null) {
                     dismissPromptSafely(prompt, res);
                     restoreComposerFocus();
                     return;
                 }
 
-                // Case 2: webkitdirectory Folder upload (ACTION_OPEN_DOCUMENT_TREE returns a tree URI)
+                // Case 2: webkitdirectory Folder upload (ACTION_OPEN_DOCUMENT_TREE returns a tree URI).
+                // Keep Folder confirm() off-UI-thread because GeckoView's IntentUtils.traverseTreeUri does disk/SAF I/O!
                 if (prompt.type == GeckoSession.PromptDelegate.FilePrompt.Type.FOLDER) {
                     Uri treeUri = data.getData();
                     if (treeUri == null) {
@@ -1212,12 +1272,12 @@ public class MainActivity extends AppCompatActivity {
                             Log.d(TAG, "Folder upload confirm error: " + ex.getMessage());
                             response = !prompt.isComplete() ? prompt.dismiss() : null;
                         }
-                        finishUploadOnMainThread(res, response, uploadGen, failed);
+                        finishFolderUploadOnMainThread(res, response, uploadGen, failed);
                     });
                     return;
                 }
 
-                // Case 3: Standard single/multiple photo or cloud/local document upload
+                // Case 3: Standard single/multiple photo, video, cloud, or document upload
                 List<Uri> pickedUris = new ArrayList<>();
                 ClipData clipData = data.getClipData();
                 if (clipData != null && clipData.getItemCount() > 0) {
@@ -1225,7 +1285,9 @@ public class MainActivity extends AppCompatActivity {
                         Uri u = clipData.getItemAt(i).getUri();
                         if (u != null) pickedUris.add(u);
                     }
-                } else if (data.getData() != null) {
+                }
+                // Guard against ClipData entries with null URI: still check data.getData() if pickedUris is empty!
+                if (pickedUris.isEmpty() && data.getData() != null) {
                     pickedUris.add(data.getData());
                 }
 
@@ -1240,44 +1302,98 @@ public class MainActivity extends AppCompatActivity {
                     pickedUris = new ArrayList<>(pickedUris.subList(0, 1));
                 }
 
-                // ZERO ContentResolver query / openInputStream on UI thread (prevents 5-30s ANRs on cloud URIs!)
+                // ZERO ContentResolver query / openInputStream / HEIC transcode on UI thread!
                 final List<Uri> urisToCopy = pickedUris;
+                final int requestedCount = urisToCopy.size();
                 final long uploadGen = app.nextUploadGeneration();
-                final String pillText = buildAttachingLabel(prompt, urisToCopy.size());
+                final String pillText = buildAttachingLabel(prompt, requestedCount);
                 scheduleAttachingPill(pillText);
 
                 app.getUploadExecutor().execute(() -> {
-                    List<Uri> preparedUris = new ArrayList<>(urisToCopy.size());
+                    List<Uri> preparedUris = new ArrayList<>(requestedCount);
                     for (Uri rawUri : urisToCopy) {
-                        Uri prepared = copyPickedUriOffUiThread(appContext, app, rawUri);
+                        Uri prepared = copyPickedUriOffUiThread(appContext, rawUri);
                         if (prepared != null) {
                             preparedUris.add(prepared);
                         }
                     }
-
-                    boolean failed = preparedUris.isEmpty();
-                    GeckoSession.PromptDelegate.PromptResponse response;
-                    try {
-                        if (preparedUris.isEmpty()) {
-                            response = !prompt.isComplete() ? prompt.dismiss() : null;
-                        } else if (prompt.type == GeckoSession.PromptDelegate.FilePrompt.Type.MULTIPLE) {
-                            response = prompt.confirm(appContext, preparedUris.toArray(new Uri[0]));
-                        } else {
-                            response = prompt.confirm(appContext, preparedUris.get(0));
-                        }
-                    } catch (Exception ex) {
-                        failed = true;
-                        Log.d(TAG, "FilePrompt confirm error: " + ex.getMessage());
-                        response = !prompt.isComplete() ? prompt.dismiss() : null;
-                    }
-
-                    finishUploadOnMainThread(res, response, uploadGen, failed);
+                    // Call FilePrompt.confirm() strictly on MAIN UI THREAD (O(1) for file:// URIs;
+                    // avoids GeckoView PromptController$PromptStorage unsynchronized HashMap races!).
+                    completeFileUploadOnMainThread(prompt, res, preparedUris, uploadGen, requestedCount);
                 });
             }
         );
     }
 
-    private void finishUploadOnMainThread(
+    /**
+     * Completes a prepared file:// upload strictly on the main UI thread:
+     * 1. Ensures displayed GeckoSession is active BEFORE completing the prompt.
+     * 2. Calls FilePrompt.confirm(appContext, ...) on the UI thread (O(1) path lookup for file:// URIs).
+     * 3. Completes GeckoResult and shows clear error/partial-failure toasts.
+     * 4. Defers restoreComposerFocus() slightly (80ms) so the page's <input type="file"> change event runs cleanly.
+     */
+    private void completeFileUploadOnMainThread(
+        @NonNull GeckoSession.PromptDelegate.FilePrompt prompt,
+        @NonNull GeckoResult<GeckoSession.PromptDelegate.PromptResponse> res,
+        @NonNull List<Uri> preparedUris,
+        long uploadGen,
+        int requestedCount
+    ) {
+        final Context appContext = app.getApplicationContext();
+        mainHandler.post(() -> {
+            MainActivity active = app.getActiveActivity();
+            if (active != null && uploadGen == app.currentUploadGeneration()) {
+                active.hideAttachingPill();
+            }
+
+            if (active != null && active.app.isUnlocked()) {
+                GeckoSession displayed = active.getDisplayedSession();
+                if (displayed != null && displayed.isOpen()) {
+                    displayed.setActive(true);
+                }
+            }
+
+            boolean allFailed = preparedUris.isEmpty();
+            GeckoSession.PromptDelegate.PromptResponse response;
+            try {
+                if (preparedUris.isEmpty()) {
+                    response = !prompt.isComplete() ? prompt.dismiss() : null;
+                } else if (prompt.type == GeckoSession.PromptDelegate.FilePrompt.Type.MULTIPLE) {
+                    response = prompt.confirm(appContext, preparedUris.toArray(new Uri[0]));
+                } else {
+                    response = prompt.confirm(appContext, preparedUris.get(0));
+                }
+            } catch (Exception ex) {
+                allFailed = true;
+                Log.d(TAG, "UI-thread FilePrompt confirm error: " + ex.getMessage());
+                response = !prompt.isComplete() ? prompt.dismiss() : null;
+            }
+
+            if (response != null) {
+                completeOnce(res, response);
+            }
+
+            if (allFailed) {
+                Toast.makeText(appContext, "Could not attach selected file", Toast.LENGTH_SHORT).show();
+            } else if (requestedCount > preparedUris.size()) {
+                int missed = requestedCount - preparedUris.size();
+                Toast.makeText(
+                    appContext,
+                    "Could not attach " + missed + " of " + requestedCount + " files",
+                    Toast.LENGTH_SHORT
+                ).show();
+            }
+
+            mainHandler.postDelayed(() -> {
+                MainActivity live = app.getActiveActivity();
+                if (live != null && live.activePrompts.isEmpty()) {
+                    live.restoreComposerFocus();
+                }
+            }, POST_UPLOAD_FOCUS_DELAY_MS);
+        });
+    }
+
+    private void finishFolderUploadOnMainThread(
         @NonNull GeckoResult<GeckoSession.PromptDelegate.PromptResponse> res,
         @Nullable GeckoSession.PromptDelegate.PromptResponse finalResponse,
         long uploadGen,
@@ -1289,16 +1405,60 @@ public class MainActivity extends AppCompatActivity {
             if (active != null && uploadGen == app.currentUploadGeneration()) {
                 active.hideAttachingPill();
             }
+            if (active != null && active.app.isUnlocked()) {
+                GeckoSession displayed = active.getDisplayedSession();
+                if (displayed != null && displayed.isOpen()) {
+                    displayed.setActive(true);
+                }
+            }
             if (finalResponse != null) {
                 completeOnce(res, finalResponse);
             }
             if (failed) {
-                Toast.makeText(appContext, "Could not attach selected file", Toast.LENGTH_SHORT).show();
+                Toast.makeText(appContext, "Could not attach selected folder", Toast.LENGTH_SHORT).show();
             }
-            if (active != null) {
-                active.restoreComposerFocus();
-            }
+            mainHandler.postDelayed(() -> {
+                MainActivity live = app.getActiveActivity();
+                if (live != null && live.activePrompts.isEmpty()) {
+                    live.restoreComposerFocus();
+                }
+            }, POST_UPLOAD_FOCUS_DELAY_MS);
         });
+    }
+
+    @Nullable
+    private static Bitmap extractInlineCameraBitmap(@Nullable Intent data) {
+        if (data == null) return null;
+        Bundle extras = data.getExtras();
+        if (extras == null) return null;
+        Object raw = extras.get("data");
+        return (raw instanceof Bitmap) ? (Bitmap) raw : null;
+    }
+
+    @Nullable
+    private static Uri saveInlineBitmapToUploadCache(@NonNull Context appContext, @NonNull Bitmap bitmap) {
+        File uploadsRoot = new File(appContext.getCacheDir(), "ag_uploads");
+        File batchDir = new File(uploadsRoot, UUID.randomUUID().toString());
+        if (!batchDir.exists() && !batchDir.mkdirs()) {
+            return null;
+        }
+        File outFile = new File(batchDir, "camera_photo.jpg");
+        try (FileOutputStream out = new FileOutputStream(outFile)) {
+            if (!bitmap.compress(Bitmap.CompressFormat.JPEG, HEIC_JPEG_QUALITY, out)) {
+                //noinspection ResultOfMethodCallIgnored
+                outFile.delete();
+                return null;
+            }
+            out.flush();
+            return outFile.length() > 0L ? Uri.fromFile(outFile) : null;
+        } catch (Exception ex) {
+            Log.d(TAG, "Inline camera bitmap save failed: " + ex.getMessage());
+            if (outFile.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                outFile.delete();
+            }
+            return null;
+        }
     }
 
     @NonNull
@@ -1309,72 +1469,101 @@ public class MainActivity extends AppCompatActivity {
         if (count > 1) {
             return "Attaching " + count + " files...";
         }
-        if (prompt.mimeTypes != null) {
-            for (String mt : prompt.mimeTypes) {
-                if (mt != null) {
-                    String lower = mt.toLowerCase(Locale.US);
-                    if (lower.contains("image") || lower.contains(".png") || lower.contains(".jpg")
-                        || lower.contains(".jpeg") || lower.contains(".webp") || lower.contains(".heic")) {
-                        return "Attaching photo...";
-                    }
-                }
-            }
+        FileAcceptSpec spec = parseFileAcceptSpec(prompt);
+        if (spec.acceptsImages && !spec.acceptsNonVisual && !spec.acceptsVideos) {
+            return "Attaching photo...";
+        }
+        if (spec.acceptsVideos && !spec.acceptsImages && !spec.acceptsNonVisual) {
+            return "Attaching video...";
         }
         return "Attaching file...";
     }
 
     /**
-     * Resolves display name & streams a picked content:// URI completely off the main UI thread
-     * into cache/ag_uploads/<uuid>/<name> (UUID guarantees collision-free dirs across the 2-thread pool),
-     * falling back to the live Activity ContentResolver only on SecurityException.
+     * Streams a picked content:// URI (including Google Drive virtual documents via openTypedAssetFileDescriptor)
+     * completely off the main UI thread into cache/ag_uploads/<uuid>/<normalized_name.ext>, sniffs magic bytes
+     * so GeckoView's File.createFromFileName() always assigns the exact DOM MIME type, and auto-transcodes
+     * Samsung S25+ HEIC/HEIF camera photos to JPEG on API 28+ for full GeckoView compatibility.
      */
     @Nullable
     private static Uri copyPickedUriOffUiThread(
         @NonNull Context appContext,
-        @NonNull AntigravityApp appRef,
         @NonNull Uri rawUri
     ) {
         if ("file".equalsIgnoreCase(rawUri.getScheme())) {
+            String path = rawUri.getPath();
+            if (path != null) {
+                File f = new File(path);
+                if (f.exists() && f.length() > 0L) {
+                    File transcoded = maybeTranscodeHeicFile(f, null, null);
+                    return Uri.fromFile(transcoded);
+                }
+            }
             return rawUri;
         }
 
         ContentResolver resolver = appContext.getContentResolver();
+        String streamMime = null;
+        try {
+            streamMime = resolver.getType(rawUri);
+        } catch (Exception ignored) {
+        }
+
         InputStream in = null;
         try {
             in = resolver.openInputStream(rawUri);
-        } catch (SecurityException sec) {
-            MainActivity active = appRef.getActiveActivity();
-            if (active != null) {
-                resolver = active.getContentResolver();
-                try {
-                    in = resolver.openInputStream(rawUri);
-                } catch (Exception ex) {
-                    Log.d(TAG, "Activity resolver open failed: " + ex.getMessage());
-                }
-            }
         } catch (Exception ex) {
-            Log.d(TAG, "Off-UI openInputStream failed: " + ex.getMessage());
+            Log.d(TAG, "openInputStream failed, attempting virtual stream fallback: " + ex.getMessage());
+        }
+
+        // Virtual documents (e.g. Google Drive Docs/Sheets/Slides) require openTypedAssetFileDescriptor
+        if (in == null) {
+            try {
+                String[] streamTypes = resolver.getStreamTypes(rawUri, "*/*");
+                String exportMime = pickPreferredExportMime(streamTypes);
+                if (exportMime != null) {
+                    AssetFileDescriptor afd = resolver.openTypedAssetFileDescriptor(rawUri, exportMime, null);
+                    if (afd != null) {
+                        try {
+                            in = afd.createInputStream();
+                            streamMime = exportMime;
+                        } catch (Exception inner) {
+                            closeQuietly(afd);
+                            throw inner;
+                        }
+                    }
+                }
+            } catch (Exception ex) {
+                Log.d(TAG, "Virtual document stream open failed: " + ex.getMessage());
+            }
         }
 
         if (in == null) {
             return null;
         }
 
-        String fileName = resolveDisplayFileName(resolver, rawUri);
+        String rawName = resolveRawDisplayName(resolver, rawUri);
         File uploadsRoot = new File(appContext.getCacheDir(), "ag_uploads");
         File batchDir = new File(uploadsRoot, UUID.randomUUID().toString());
         if (!batchDir.exists() && !batchDir.mkdirs()) {
             closeQuietly(in);
             return null;
         }
-        File destFile = new File(batchDir, fileName);
+        File tempFile = new File(batchDir, "upload_tmp");
 
+        byte[] header = new byte[32];
+        int headerLen = 0;
         long totalBytes = 0L;
-        try (InputStream autoIn = in; FileOutputStream out = new FileOutputStream(destFile)) {
+        try (InputStream autoIn = in; FileOutputStream out = new FileOutputStream(tempFile)) {
             byte[] buf = new byte[65536];
             int read;
             while ((read = autoIn.read(buf)) != -1) {
                 if (read > 0) {
+                    if (headerLen < header.length) {
+                        int copy = Math.min(read, header.length - headerLen);
+                        System.arraycopy(buf, 0, header, headerLen, copy);
+                        headerLen += copy;
+                    }
                     out.write(buf, 0, read);
                     totalBytes += read;
                 }
@@ -1383,25 +1572,194 @@ public class MainActivity extends AppCompatActivity {
             if (totalBytes <= 0L) {
                 // Reject 0-byte failed/cloud-placeholder downloads cleanly
                 //noinspection ResultOfMethodCallIgnored
-                destFile.delete();
+                tempFile.delete();
                 return null;
             }
-            return Uri.fromFile(destFile);
         } catch (Exception ex) {
             Log.d(TAG, "Background upload stream copy error: " + ex.getMessage());
             try {
-                if (destFile.exists()) {
+                if (tempFile.exists()) {
                     //noinspection ResultOfMethodCallIgnored
-                    destFile.delete();
+                    tempFile.delete();
                 }
             } catch (Exception ignored) {
             }
             return null;
         }
+
+        String sniffedExt = sniffExtensionFromHeader(header, headerLen);
+        String finalName = buildNormalizedUploadFileName(rawName, sniffedExt, streamMime);
+        File finalFile = new File(batchDir, finalName);
+        if (!tempFile.renameTo(finalFile)) {
+            finalFile = tempFile;
+        }
+
+        // Auto-transcode Samsung S25+ HEIC/HEIF camera images to JPEG for GeckoView 153 compatibility
+        File readyFile = maybeTranscodeHeicFile(finalFile, sniffedExt, streamMime);
+        return Uri.fromFile(readyFile);
+    }
+
+    @Nullable
+    private static String pickPreferredExportMime(@Nullable String[] streamTypes) {
+        if (streamTypes == null || streamTypes.length == 0) return null;
+        String[] preferred = {
+            "application/pdf",
+            "image/png",
+            "image/jpeg",
+            "text/plain",
+            "text/csv"
+        };
+        for (String want : preferred) {
+            for (String candidate : streamTypes) {
+                if (candidate != null && candidate.trim().equalsIgnoreCase(want)) {
+                    return want;
+                }
+            }
+        }
+        for (String candidate : streamTypes) {
+            if (candidate != null) {
+                String c = candidate.trim();
+                if (!c.isEmpty() && !c.equals("*/*")) {
+                    return c;
+                }
+            }
+        }
+        return null;
+    }
+
+    @Nullable
+    private static String sniffExtensionFromHeader(@NonNull byte[] buf, int len) {
+        if (len >= 8
+            && (buf[0] & 0xFF) == 0x89 && buf[1] == 0x50 && buf[2] == 0x4E && buf[3] == 0x47
+            && buf[4] == 0x0D && buf[5] == 0x0A && buf[6] == 0x1A && buf[7] == 0x0A) {
+            return "png";
+        }
+        if (len >= 3
+            && (buf[0] & 0xFF) == 0xFF && (buf[1] & 0xFF) == 0xD8 && (buf[2] & 0xFF) == 0xFF) {
+            return "jpg";
+        }
+        if (len >= 6
+            && buf[0] == 'G' && buf[1] == 'I' && buf[2] == 'F' && buf[3] == '8'
+            && (buf[4] == '7' || buf[4] == '9') && buf[5] == 'a') {
+            return "gif";
+        }
+        if (len >= 12
+            && buf[0] == 'R' && buf[1] == 'I' && buf[2] == 'F' && buf[3] == 'F'
+            && buf[8] == 'W' && buf[9] == 'E' && buf[10] == 'B' && buf[11] == 'P') {
+            return "webp";
+        }
+        if (len >= 5
+            && buf[0] == '%' && buf[1] == 'P' && buf[2] == 'D' && buf[3] == 'F' && buf[4] == '-') {
+            return "pdf";
+        }
+        // ISO BMFF box ("....ftyp<brand>") -> HEIC/HEIF or MP4
+        if (len >= 12
+            && buf[4] == 'f' && buf[5] == 't' && buf[6] == 'y' && buf[7] == 'p') {
+            String brand = new String(buf, 8, 4, StandardCharsets.US_ASCII).toLowerCase(Locale.US);
+            if (brand.equals("heic") || brand.equals("heix") || brand.equals("hevc")
+                || brand.equals("hevx") || brand.equals("mif1") || brand.equals("msf1")) {
+                return "heic";
+            }
+            if (brand.equals("isom") || brand.equals("mp41") || brand.equals("mp42")
+                || brand.equals("m4v ") || brand.equals("qt  ") || brand.equals("avc1")
+                || brand.startsWith("3gp")) {
+                return "mp4";
+            }
+        }
+        return null;
     }
 
     @NonNull
-    private static String resolveDisplayFileName(@NonNull ContentResolver resolver, @NonNull Uri uri) {
+    private static File maybeTranscodeHeicFile(
+        @NonNull File sourceFile,
+        @Nullable String sniffedExt,
+        @Nullable String streamMime
+    ) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+            return sourceFile;
+        }
+        String lowerName = sourceFile.getName().toLowerCase(Locale.US);
+        boolean isHeic = "heic".equals(sniffedExt)
+            || lowerName.endsWith(".heic")
+            || lowerName.endsWith(".heif")
+            || (streamMime != null && (
+                streamMime.equalsIgnoreCase("image/heic") || streamMime.equalsIgnoreCase("image/heif")
+            ));
+        if (!isHeic) {
+            return sourceFile;
+        }
+        return transcodeHeicToJpegApi28(sourceFile);
+    }
+
+    @RequiresApi(api = Build.VERSION_CODES.P)
+    @NonNull
+    private static File transcodeHeicToJpegApi28(@NonNull File sourceFile) {
+        String name = sourceFile.getName();
+        int dot = name.lastIndexOf('.');
+        String stem = (dot > 0) ? name.substring(0, dot) : name;
+        File parent = sourceFile.getParentFile();
+        if (parent == null) return sourceFile;
+        File jpgFile = new File(parent, stem + ".jpg");
+        if (jpgFile.equals(sourceFile)) {
+            jpgFile = new File(parent, stem + "_converted.jpg");
+        }
+
+        Bitmap bmp = null;
+        try {
+            ImageDecoder.Source src = ImageDecoder.createSource(sourceFile);
+            try {
+                bmp = ImageDecoder.decodeBitmap(src, (decoder, info, s) -> {
+                    decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);
+                    int w = info.getSize().getWidth();
+                    int h = info.getSize().getHeight();
+                    int maxDim = Math.max(w, h);
+                    if (maxDim > MAX_HEIC_TRANSCODE_EDGE) {
+                        float scale = (float) MAX_HEIC_TRANSCODE_EDGE / (float) maxDim;
+                        decoder.setTargetSize(
+                            Math.max(1, Math.round(w * scale)),
+                            Math.max(1, Math.round(h * scale))
+                        );
+                    }
+                });
+            } catch (OutOfMemoryError oom) {
+                bmp = ImageDecoder.decodeBitmap(src, (decoder, info, s) -> {
+                    decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);
+                    decoder.setTargetSampleSize(2);
+                });
+            }
+
+            if (bmp == null) {
+                return sourceFile;
+            }
+            try (FileOutputStream out = new FileOutputStream(jpgFile)) {
+                if (!bmp.compress(Bitmap.CompressFormat.JPEG, HEIC_JPEG_QUALITY, out)) {
+                    //noinspection ResultOfMethodCallIgnored
+                    jpgFile.delete();
+                    return sourceFile;
+                }
+                out.flush();
+            }
+            if (jpgFile.exists() && jpgFile.length() > 0L) {
+                //noinspection ResultOfMethodCallIgnored
+                sourceFile.delete();
+                return jpgFile;
+            }
+        } catch (Throwable ex) {
+            Log.d(TAG, "HEIC->JPEG transcode fallback to raw file: " + ex.getMessage());
+            if (jpgFile.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                jpgFile.delete();
+            }
+        } finally {
+            if (bmp != null && !bmp.isRecycled()) {
+                bmp.recycle();
+            }
+        }
+        return sourceFile;
+    }
+
+    @Nullable
+    private static String resolveRawDisplayName(@NonNull ContentResolver resolver, @NonNull Uri uri) {
         String name = null;
         try (Cursor cursor = resolver.query(
             uri,
@@ -1425,30 +1783,70 @@ public class MainActivity extends AppCompatActivity {
                 name = name.substring(slash + 1);
             }
             name = name.replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]", "_").trim();
+            if (name.isEmpty() || name.equals(".") || name.equals("..")) {
+                name = null;
+            }
         }
+        return name;
+    }
 
-        String mime = null;
-        try {
-            mime = resolver.getType(uri);
-        } catch (Exception ignored) {
-        }
-        String extFromMime = extensionFromMime(mime);
+    /**
+     * Ensures the on-disk filename always ends in an accurate lowercase known extension so GeckoView's
+     * File.createFromFileName() sets the exact DOM file.type (handles filenames containing dots like
+     * "Screenshot 2026.12.18", uppercase ".JPG"/".PNG", and missing/generic ".bin" extensions).
+     */
+    @NonNull
+    private static String buildNormalizedUploadFileName(
+        @Nullable String rawName,
+        @Nullable String sniffedExt,
+        @Nullable String streamMime
+    ) {
+        MimeTypeMap mimeMap = MimeTypeMap.getSingleton();
+        String extFromMime = extensionFromMime(streamMime);
+        String bestDetectedExt = (sniffedExt != null && !sniffedExt.isEmpty())
+            ? sniffedExt.toLowerCase(Locale.US)
+            : ((extFromMime != null && !extFromMime.isEmpty()) ? extFromMime.toLowerCase(Locale.US) : null);
 
-        if (name == null || name.isEmpty() || name.equals(".") || name.equals("..")) {
-            String prefix = (mime != null && mime.toLowerCase(Locale.US).startsWith("image/"))
-                ? "photo_"
-                : "upload_";
-            String ext = (extFromMime != null && !extFromMime.isEmpty()) ? ("." + extFromMime) : ".bin";
+        if (rawName == null) {
+            boolean looksLikeImage = "png".equals(bestDetectedExt)
+                || "jpg".equals(bestDetectedExt)
+                || "webp".equals(bestDetectedExt)
+                || "gif".equals(bestDetectedExt)
+                || "heic".equals(bestDetectedExt)
+                || (streamMime != null && streamMime.toLowerCase(Locale.US).startsWith("image/"));
+            String prefix = looksLikeImage ? "photo_" : "upload_";
+            String ext = bestDetectedExt != null ? ("." + bestDetectedExt) : ".bin";
             return prefix + System.currentTimeMillis() + ext;
         }
 
-        if (!name.contains(".") && extFromMime != null && !extFromMime.isEmpty()) {
-            name = name + "." + extFromMime;
+        String name = rawName;
+        int lastDot = name.lastIndexOf('.');
+        String trailingExt = (lastDot > 0 && lastDot + 1 < name.length())
+            ? name.substring(lastDot + 1).toLowerCase(Locale.US)
+            : null;
+        boolean hasKnownExt = trailingExt != null
+            && !trailingExt.equals("bin")
+            && mapExtensionToMime(mimeMap, trailingExt) != null;
+
+        if (hasKnownExt) {
+            // Lowercase ONLY the trailing extension (e.g. IMG_001.JPG -> IMG_001.jpg)
+            name = name.substring(0, lastDot + 1) + trailingExt;
+        } else {
+            // Strip dummy ".bin" if we detected a real extension
+            if ("bin".equals(trailingExt) && bestDetectedExt != null) {
+                name = name.substring(0, lastDot);
+            }
+            if (bestDetectedExt != null) {
+                name = name + "." + bestDetectedExt;
+            } else if (!name.contains(".")) {
+                name = name + ".bin";
+            }
         }
+
         if (name.length() > 140) {
             int dot = name.lastIndexOf('.');
             String ext = (dot > 0 && name.length() - dot <= 12) ? name.substring(dot) : "";
-            name = name.substring(0, 128) + ext;
+            name = name.substring(0, Math.max(1, 140 - ext.length())) + ext;
         }
         return name;
     }
@@ -1457,8 +1855,9 @@ public class MainActivity extends AppCompatActivity {
     private static String extensionFromMime(@Nullable String mime) {
         if (mime == null || mime.trim().isEmpty()) return null;
         String lower = mime.trim().toLowerCase(Locale.US);
+        if (lower.equals("application/octet-stream")) return null;
         String ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(lower);
-        if (ext != null && !ext.isEmpty()) return ext;
+        if (ext != null && !ext.isEmpty()) return ext.toLowerCase(Locale.US);
         switch (lower) {
             case "image/webp":
                 return "webp";
@@ -1466,6 +1865,10 @@ public class MainActivity extends AppCompatActivity {
                 return "heic";
             case "image/heif":
                 return "heif";
+            case "image/avif":
+                return "avif";
+            case "image/svg+xml":
+                return "svg";
             case "application/json":
                 return "json";
             case "text/markdown":
@@ -1498,6 +1901,201 @@ public class MainActivity extends AppCompatActivity {
         return "application/octet-stream";
     }
 
+    private boolean canResolveIntent(@NonNull String action) {
+        try {
+            Intent intent = new Intent(action);
+            return intent.resolveActivity(getPackageManager()) != null;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private static boolean isSystemPhotoPickerAvailable() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            return true;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                return SdkExtensions.getExtensionVersion(Build.VERSION_CODES.R) >= 2;
+            } catch (Throwable ignored) {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    private static int resolvePickImagesMaxLimit() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            try {
+                return Math.max(2, Math.min(MediaStore.getPickImagesMaxLimit(), MAX_PHOTO_PICKER_ITEMS));
+            } catch (Throwable ignored) {
+            }
+        }
+        return MAX_PHOTO_PICKER_ITEMS;
+    }
+
+    private void showAttachBottomSheet(
+        @NonNull GeckoSession.PromptDelegate.FilePrompt prompt,
+        @NonNull GeckoResult<GeckoSession.PromptDelegate.PromptResponse> result,
+        @NonNull FileAcceptSpec spec
+    ) {
+        if (!canShowPromptNow()) {
+            dismissPromptSafely(prompt, result);
+            return;
+        }
+
+        Dialog dialog = new Dialog(this, R.style.Theme_AntigravityBrowser_BottomSheet);
+        View sheetView = LayoutInflater.from(this).inflate(R.layout.dialog_attach_sheet, null, false);
+        dialog.setContentView(sheetView);
+        dialog.setCancelable(true);
+        dialog.setCanceledOnTouchOutside(true);
+
+        Window w = dialog.getWindow();
+        if (w != null) {
+            w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            w.setGravity(Gravity.BOTTOM);
+            w.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        }
+
+        // Apply nav-bar safe bottom inset padding so the sheet never overlaps 3-button or gesture nav
+        View sheetRoot = sheetView.findViewById(R.id.attach_sheet_root);
+        if (sheetRoot != null) {
+            final int baseBottomPad = sheetRoot.getPaddingBottom();
+            ViewCompat.setOnApplyWindowInsetsListener(sheetRoot, (v, insets) -> {
+                Insets nav = insets.getInsets(WindowInsetsCompat.Type.navigationBars());
+                v.setPadding(
+                    v.getPaddingLeft(),
+                    v.getPaddingTop(),
+                    v.getPaddingRight(),
+                    baseBottomPad + nav.bottom
+                );
+                return insets;
+            });
+        }
+
+        View rowPhotos = sheetView.findViewById(R.id.attach_row_photos);
+        TextView photosTitle = sheetView.findViewById(R.id.attach_row_photos_title);
+        TextView photosSubtitle = sheetView.findViewById(R.id.attach_row_photos_subtitle);
+        View rowCamera = sheetView.findViewById(R.id.attach_row_camera);
+        View rowVideo = sheetView.findViewById(R.id.attach_row_video);
+        View rowFiles = sheetView.findViewById(R.id.attach_row_files);
+
+        boolean showPhotos = spec.acceptsImages || spec.acceptsVideos;
+        if (rowPhotos != null) {
+            rowPhotos.setVisibility(showPhotos ? View.VISIBLE : View.GONE);
+            if (photosTitle != null) {
+                if (spec.acceptsImages && spec.acceptsVideos) {
+                    photosTitle.setText("Photos & Videos");
+                } else if (spec.acceptsImages) {
+                    photosTitle.setText("Photos");
+                } else {
+                    photosTitle.setText("Videos");
+                }
+            }
+            if (photosSubtitle != null) {
+                photosSubtitle.setText(
+                    isSystemPhotoPickerAvailable()
+                        ? "Photo Picker · Screenshots & Albums"
+                        : "Gallery · Screenshots & Albums"
+                );
+            }
+        }
+
+        boolean showCamera = spec.acceptsImages && canResolveIntent(MediaStore.ACTION_IMAGE_CAPTURE);
+        if (rowCamera != null) {
+            rowCamera.setVisibility(showCamera ? View.VISIBLE : View.GONE);
+        }
+
+        boolean showVideo = spec.acceptsVideos && canResolveIntent(MediaStore.ACTION_VIDEO_CAPTURE);
+        if (rowVideo != null) {
+            rowVideo.setVisibility(showVideo ? View.VISIBLE : View.GONE);
+        }
+
+        final boolean[] launchingExternalPicker = { false };
+        final ActivePromptHandle sheetHandle = showTrackedPromptDialog(
+            dialog,
+            prompt,
+            result,
+            launchingExternalPicker
+        );
+        if (w != null) {
+            w.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        }
+
+        if (rowPhotos != null) {
+            rowPhotos.setOnClickListener(v -> {
+                launchingExternalPicker[0] = true;
+                activePrompts.remove(sheetHandle);
+                dialog.dismiss();
+                app.setPendingFileUpload(prompt, result, null);
+                launchIntentCandidatesOrDismiss(buildPhotoPickerIntents(prompt, spec), prompt, result);
+            });
+        }
+
+        if (rowCamera != null) {
+            rowCamera.setOnClickListener(v -> {
+                launchingExternalPicker[0] = true;
+                activePrompts.remove(sheetHandle);
+                dialog.dismiss();
+                startCameraOrVideoCaptureFlow(prompt, result, false);
+            });
+        }
+
+        if (rowVideo != null) {
+            rowVideo.setOnClickListener(v -> {
+                launchingExternalPicker[0] = true;
+                activePrompts.remove(sheetHandle);
+                dialog.dismiss();
+                startCameraOrVideoCaptureFlow(prompt, result, true);
+            });
+        }
+
+        if (rowFiles != null) {
+            rowFiles.setOnClickListener(v -> {
+                launchingExternalPicker[0] = true;
+                activePrompts.remove(sheetHandle);
+                dialog.dismiss();
+                app.setPendingFileUpload(prompt, result, null);
+                launchIntentCandidatesOrDismiss(buildDocumentPickerIntents(prompt, spec), prompt, result);
+            });
+        }
+    }
+
+    private void startCameraOrVideoCaptureFlow(
+        @NonNull GeckoSession.PromptDelegate.FilePrompt prompt,
+        @NonNull GeckoResult<GeckoSession.PromptDelegate.PromptResponse> result,
+        boolean isVideo
+    ) {
+        File uploadsRoot = new File(getApplicationContext().getCacheDir(), "ag_uploads");
+        if (!uploadsRoot.exists() && !uploadsRoot.mkdirs()) {
+            app.setPendingFileUpload(prompt, result, null);
+            FileAcceptSpec spec = parseFileAcceptSpec(prompt);
+            launchIntentCandidatesOrDismiss(buildDocumentPickerIntents(prompt, spec), prompt, result);
+            return;
+        }
+        String prefix = isVideo ? "vid_" : "cam_";
+        String ext = isVideo ? ".mp4" : ".jpg";
+        File captureFile = new File(uploadsRoot, prefix + UUID.randomUUID() + ext);
+        app.setPendingFileUpload(prompt, result, captureFile);
+
+        // Manifest declares CAMERA, so Android requires runtime CAMERA grant before launching capture intents!
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
+            == PackageManager.PERMISSION_GRANTED) {
+            launchCameraCaptureOrFallback(prompt, result, captureFile, isVideo);
+        } else {
+            app.markInternalActivityLaunched();
+            try {
+                cameraCapturePermissionLauncher.launch(Manifest.permission.CAMERA);
+            } catch (Exception ex) {
+                app.setPendingInternalActivity(false);
+                app.setInternalFlowActive(false);
+                app.setPendingCaptureFile(null);
+                FileAcceptSpec spec = parseFileAcceptSpec(prompt);
+                launchIntentCandidatesOrDismiss(buildDocumentPickerIntents(prompt, spec), prompt, result);
+            }
+        }
+    }
+
     private void launchCameraCaptureOrFallback(
         @NonNull GeckoSession.PromptDelegate.FilePrompt prompt,
         @NonNull GeckoResult<GeckoSession.PromptDelegate.PromptResponse> result,
@@ -1525,8 +2123,7 @@ public class MainActivity extends AppCompatActivity {
                 camIntent.putExtra("android.intent.extras.LENS_FACING_BACK", 1);
                 camIntent.putExtra("android.intent.extra.USE_FRONT_CAMERA", false);
             }
-            app.setInternalFlowActive(true);
-            app.setPendingInternalActivity(true);
+            app.markInternalActivityLaunched();
             filePickerLauncher.launch(camIntent);
             return;
         } catch (Exception ex) {
@@ -1539,17 +2136,17 @@ public class MainActivity extends AppCompatActivity {
             }
             app.setPendingCaptureFile(null);
         }
-        launchStandardFilePicker(prompt, result);
+        FileAcceptSpec spec = parseFileAcceptSpec(prompt);
+        launchIntentCandidatesOrDismiss(buildDocumentPickerIntents(prompt, spec), prompt, result);
     }
 
-    private void launchStandardFilePicker(
+    private void launchIntentCandidatesOrDismiss(
+        @NonNull List<Intent> candidates,
         @NonNull GeckoSession.PromptDelegate.FilePrompt prompt,
         @NonNull GeckoResult<GeckoSession.PromptDelegate.PromptResponse> result
     ) {
-        List<Intent> candidates = buildFilePickerIntents(prompt);
         boolean launched = false;
-        app.setInternalFlowActive(true);
-        app.setPendingInternalActivity(true);
+        app.markInternalActivityLaunched();
         for (Intent pickerIntent : candidates) {
             try {
                 filePickerLauncher.launch(pickerIntent);
@@ -1567,38 +2164,12 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    private static boolean acceptsImageOrWildcard(@NonNull GeckoSession.PromptDelegate.FilePrompt prompt) {
-        if (prompt.mimeTypes == null || prompt.mimeTypes.length == 0) return true;
-        for (String raw : prompt.mimeTypes) {
-            if (raw == null) continue;
-            String lower = raw.toLowerCase(Locale.US);
-            if (lower.contains("*/*") || lower.contains("image/")
-                || lower.contains(".jpg") || lower.contains(".jpeg") || lower.contains(".png")) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static boolean acceptsVideoOnly(@NonNull GeckoSession.PromptDelegate.FilePrompt prompt) {
-        if (prompt.mimeTypes == null || prompt.mimeTypes.length == 0) return false;
-        if (acceptsImageOrWildcard(prompt)) return false;
-        for (String raw : prompt.mimeTypes) {
-            if (raw == null) continue;
-            String lower = raw.toLowerCase(Locale.US);
-            if (lower.contains("video/") || lower.contains(".mp4")
-                || lower.contains(".webm") || lower.contains(".mov")) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     @NonNull
-    private List<Intent> buildFilePickerIntents(@NonNull GeckoSession.PromptDelegate.FilePrompt prompt) {
+    private static FileAcceptSpec parseFileAcceptSpec(@NonNull GeckoSession.PromptDelegate.FilePrompt prompt) {
         Set<String> resolvedMimes = new LinkedHashSet<>();
-        boolean hasWildcardAll = false;
+        boolean acceptsAll = false;
         boolean hasUnresolvedEntry = false;
+        int nonBlankTokens = 0;
 
         if (prompt.mimeTypes != null && prompt.mimeTypes.length > 0) {
             MimeTypeMap mimeMap = MimeTypeMap.getSingleton();
@@ -1607,8 +2178,9 @@ public class MainActivity extends AppCompatActivity {
                 for (String token : raw.split(",")) {
                     String item = token.trim().toLowerCase(Locale.US);
                     if (item.isEmpty()) continue;
+                    nonBlankTokens++;
                     if (item.equals("*/*") || item.equals("*")) {
-                        hasWildcardAll = true;
+                        acceptsAll = true;
                         continue;
                     }
                     if (item.startsWith(".")) {
@@ -1631,57 +2203,125 @@ public class MainActivity extends AppCompatActivity {
                     }
                 }
             }
-        } else {
-            hasWildcardAll = true;
         }
 
-        boolean isMultiple = prompt.type == GeckoSession.PromptDelegate.FilePrompt.Type.MULTIPLE;
-        boolean allImagesOnly = false;
-        boolean allVisualMediaOnly = false;
+        if (nonBlankTokens == 0) {
+            acceptsAll = true;
+        }
 
-        if (!hasWildcardAll && !hasUnresolvedEntry && !resolvedMimes.isEmpty()) {
-            allImagesOnly = true;
-            allVisualMediaOnly = true;
+        boolean acceptsImages = acceptsAll;
+        boolean acceptsVideos = acceptsAll;
+        boolean acceptsNonVisual = acceptsAll || hasUnresolvedEntry;
+
+        if (!acceptsAll) {
             for (String m : resolvedMimes) {
-                if (!m.startsWith("image/")) {
-                    allImagesOnly = false;
-                }
-                if (!m.startsWith("image/") && !m.startsWith("video/")) {
-                    allVisualMediaOnly = false;
+                if (m.startsWith("image/")) {
+                    acceptsImages = true;
+                } else if (m.startsWith("video/")) {
+                    acceptsVideos = true;
+                } else {
+                    acceptsNonVisual = true;
                 }
             }
         }
+
+        return new FileAcceptSpec(
+            acceptsAll,
+            acceptsImages,
+            acceptsVideos,
+            acceptsNonVisual,
+            hasUnresolvedEntry,
+            resolvedMimes
+        );
+    }
+
+    @NonNull
+    private List<Intent> buildPhotoPickerIntents(
+        @NonNull GeckoSession.PromptDelegate.FilePrompt prompt,
+        @NonNull FileAcceptSpec spec
+    ) {
+        boolean isMultiple = prompt.type == GeckoSession.PromptDelegate.FilePrompt.Type.MULTIPLE;
+        boolean imagesOnly = spec.acceptsImages && !spec.acceptsVideos;
+        boolean videosOnly = !spec.acceptsImages && spec.acceptsVideos;
 
         List<Intent> candidates = new ArrayList<>(3);
 
-        // 1. Android 13+ native Photo Picker for image-only / visual-media prompts (instant, zero double chooser!)
-        if ((allImagesOnly || allVisualMediaOnly) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            Intent photoIntent = new Intent(MediaStore.ACTION_PICK_IMAGES);
-            if (allImagesOnly) {
+        // 1. Native Android Photo Picker (API 33+ and backported API 30-32 R-extension >= 2)
+        if (isSystemPhotoPickerAvailable()) {
+            Intent photoIntent = new Intent(ACTION_PICK_IMAGES_COMPAT);
+            // CRITICAL: Set type ONLY when restricted to images-only or videos-only;
+            // OMIT setType() for mixed images+videos so Photo Picker shows both without rejecting */*!
+            if (imagesOnly) {
                 photoIntent.setType("image/*");
+            } else if (videosOnly) {
+                photoIntent.setType("video/*");
             }
             if (isMultiple) {
-                int maxPick = Math.max(2, Math.min(MediaStore.getPickImagesMaxLimit(), MAX_PHOTO_PICKER_ITEMS));
-                photoIntent.putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, maxPick);
+                photoIntent.putExtra(EXTRA_PICK_IMAGES_MAX_COMPAT, resolvePickImagesMaxLimit());
             }
             candidates.add(photoIntent);
         }
 
-        // 2. General / mixed files: direct ACTION_OPEN_DOCUMENT without redundant chooser lag
+        // 2. Fallback on Android 8-12 (or devices without Photo Picker): ACTION_GET_CONTENT visual media
+        Intent getContent = new Intent(Intent.ACTION_GET_CONTENT);
+        getContent.addCategory(Intent.CATEGORY_OPENABLE);
+        getContent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        applyVisualMimeFilters(getContent, imagesOnly, videosOnly);
+        if (isMultiple) {
+            getContent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        }
+        candidates.add(getContent);
+
+        // 3. Universal fallback: ACTION_OPEN_DOCUMENT visual media
+        Intent openDoc = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        openDoc.addCategory(Intent.CATEGORY_OPENABLE);
+        openDoc.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        applyVisualMimeFilters(openDoc, imagesOnly, videosOnly);
+        if (isMultiple) {
+            openDoc.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        }
+        candidates.add(openDoc);
+
+        return candidates;
+    }
+
+    private static void applyVisualMimeFilters(
+        @NonNull Intent intent,
+        boolean imagesOnly,
+        boolean videosOnly
+    ) {
+        if (imagesOnly) {
+            intent.setType("image/*");
+        } else if (videosOnly) {
+            intent.setType("video/*");
+        } else {
+            intent.setType("*/*");
+            intent.putExtra(Intent.EXTRA_MIME_TYPES, new String[] { "image/*", "video/*" });
+        }
+    }
+
+    @NonNull
+    private List<Intent> buildDocumentPickerIntents(
+        @NonNull GeckoSession.PromptDelegate.FilePrompt prompt,
+        @NonNull FileAcceptSpec spec
+    ) {
+        boolean isMultiple = prompt.type == GeckoSession.PromptDelegate.FilePrompt.Type.MULTIPLE;
+        boolean allowAll = spec.acceptsAll || spec.hasUnresolvedEntry;
+        List<Intent> candidates = new ArrayList<>(2);
+
         Intent docIntent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         docIntent.addCategory(Intent.CATEGORY_OPENABLE);
         docIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-        applyMimeFilters(docIntent, resolvedMimes, hasWildcardAll || hasUnresolvedEntry);
+        applyMimeFilters(docIntent, spec.resolvedMimes, allowAll);
         if (isMultiple) {
             docIntent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
         }
         candidates.add(docIntent);
 
-        // 3. Universal fallback: ACTION_GET_CONTENT
         Intent fallback = new Intent(Intent.ACTION_GET_CONTENT);
         fallback.addCategory(Intent.CATEGORY_OPENABLE);
         fallback.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-        applyMimeFilters(fallback, resolvedMimes, hasWildcardAll || hasUnresolvedEntry);
+        applyMimeFilters(fallback, spec.resolvedMimes, allowAll);
         if (isMultiple) {
             fallback.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
         }
@@ -1728,28 +2368,80 @@ public class MainActivity extends AppCompatActivity {
                 return "image/heic";
             case "heif":
                 return "image/heif";
+            case "avif":
+                return "image/avif";
+            case "bmp":
+                return "image/bmp";
             case "svg":
                 return "image/svg+xml";
+            case "ico":
+                return "image/x-icon";
             case "pdf":
                 return "application/pdf";
             case "zip":
                 return "application/zip";
+            case "gz":
+                return "application/gzip";
+            case "tar":
+                return "application/x-tar";
             case "md":
             case "markdown":
             case "txt":
+            case "log":
+            case "yaml":
+            case "yml":
+            case "ts":
+            case "tsx":
+            case "jsx":
+            case "py":
+            case "java":
+            case "kt":
+            case "c":
+            case "cpp":
+            case "h":
                 return "text/plain";
             case "json":
                 return "application/json";
             case "csv":
                 return "text/csv";
+            case "xml":
+                return "application/xml";
+            case "html":
+            case "htm":
+                return "text/html";
+            case "js":
+                return "text/javascript";
             case "mp4":
+            case "m4v":
                 return "video/mp4";
             case "webm":
                 return "video/webm";
+            case "mov":
+                return "video/quicktime";
+            case "mkv":
+                return "video/x-matroska";
+            case "3gp":
+                return "video/3gpp";
             case "mp3":
                 return "audio/mpeg";
             case "wav":
                 return "audio/wav";
+            case "ogg":
+                return "audio/ogg";
+            case "m4a":
+                return "audio/mp4";
+            case "doc":
+                return "application/msword";
+            case "docx":
+                return "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+            case "xls":
+                return "application/vnd.ms-excel";
+            case "xlsx":
+                return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+            case "ppt":
+                return "application/vnd.ms-powerpoint";
+            case "pptx":
+                return "application/vnd.openxmlformats-officedocument.presentationml.presentation";
             default:
                 return null;
         }
@@ -1834,8 +2526,7 @@ public class MainActivity extends AppCompatActivity {
         }
         prefs.edit().putBoolean(PREF_NOTIF_PERM_REQUESTED, true).apply();
 
-        app.setInternalFlowActive(true);
-        app.setPendingInternalActivity(true);
+        app.markInternalActivityLaunched();
         try {
             notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS);
         } catch (Exception ex) {
@@ -2310,7 +3001,7 @@ public class MainActivity extends AppCompatActivity {
         // 5. Voice Microphone, Camera, Notifications, Autoplay & Storage Permissions
         session.setPermissionDelegate(createPermissionDelegate());
 
-        // 6. Complete Native Dark Prompts (Alerts, Date/Time, Share, Popups, Uploads, Confirmations)
+        // 6. Complete Native Dark Prompts (Alerts, Date/Time, Share, Popups, Bottom-Sheet Attach, Confirmations)
         session.setPromptDelegate(createPromptDelegate());
     }
 
@@ -2354,8 +3045,7 @@ public class MainActivity extends AppCompatActivity {
                     }
                 }
                 app.setPendingAndroidPermCallback(callback);
-                app.setInternalFlowActive(true);
-                app.setPendingInternalActivity(true);
+                app.markInternalActivityLaunched();
                 try {
                     androidPermissionsLauncher.launch(permissions);
                 } catch (Exception ex) {
@@ -2416,8 +3106,7 @@ public class MainActivity extends AppCompatActivity {
                 app.setPendingMediaRequest(
                     new AntigravityApp.PendingMediaRequest(selectedVideo, selectedAudio, callback)
                 );
-                app.setInternalFlowActive(true);
-                app.setPendingInternalActivity(true);
+                app.markInternalActivityLaunched();
                 try {
                     mediaPermissionsLauncher.launch(missingPerms.toArray(new String[0]));
                 } catch (Exception ex) {
@@ -2642,8 +3331,7 @@ public class MainActivity extends AppCompatActivity {
 
                 GeckoResult<PromptResponse> result = new GeckoResult<>();
                 app.setPendingShare(prompt, result);
-                app.setInternalFlowActive(true);
-                app.setPendingInternalActivity(true);
+                app.markInternalActivityLaunched();
                 try {
                     shareLauncher.launch(Intent.createChooser(sendIntent, "Share"));
                 } catch (Exception ex) {
@@ -2876,16 +3564,16 @@ public class MainActivity extends AppCompatActivity {
                 }
 
                 GeckoResult<PromptResponse> result = new GeckoResult<>();
+                FileAcceptSpec spec = parseFileAcceptSpec(prompt);
 
-                // Case 1: Folder upload (webkitdirectory) -> ACTION_OPEN_DOCUMENT_TREE
+                // Route 1: Folder upload (webkitdirectory) -> ACTION_OPEN_DOCUMENT_TREE directly
                 if (prompt.type == FilePrompt.Type.FOLDER) {
                     app.setPendingFileUpload(prompt, result, null);
                     Intent treeIntent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
                     treeIntent.addFlags(
                         Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
                     );
-                    app.setInternalFlowActive(true);
-                    app.setPendingInternalActivity(true);
+                    app.markInternalActivityLaunched();
                     try {
                         filePickerLauncher.launch(treeIntent);
                     } catch (Exception ex) {
@@ -2897,37 +3585,28 @@ public class MainActivity extends AppCompatActivity {
                     return result;
                 }
 
-                // Case 2: Camera photo or video capture (<input type="file" capture="...">)
-                boolean wantsPhotoCapture = prompt.capture != FilePrompt.Capture.NONE && acceptsImageOrWildcard(prompt);
-                boolean wantsVideoCapture = prompt.capture != FilePrompt.Capture.NONE && acceptsVideoOnly(prompt);
-                if (wantsPhotoCapture || wantsVideoCapture) {
-                    File uploadsRoot = new File(getApplicationContext().getCacheDir(), "ag_uploads");
-                    if (uploadsRoot.exists() || uploadsRoot.mkdirs()) {
-                        String ext = wantsVideoCapture ? ".mp4" : ".jpg";
-                        File captureFile = new File(uploadsRoot, "cam_" + UUID.randomUUID() + ext);
-                        app.setPendingFileUpload(prompt, result, captureFile);
-                        if (ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.CAMERA)
-                            == PackageManager.PERMISSION_GRANTED) {
-                            launchCameraCaptureOrFallback(prompt, result, captureFile, wantsVideoCapture);
-                        } else {
-                            app.setInternalFlowActive(true);
-                            app.setPendingInternalActivity(true);
-                            try {
-                                cameraCapturePermissionLauncher.launch(Manifest.permission.CAMERA);
-                            } catch (Exception ex) {
-                                app.setPendingInternalActivity(false);
-                                app.setInternalFlowActive(false);
-                                app.setPendingCaptureFile(null);
-                                launchStandardFilePicker(prompt, result);
-                            }
-                        }
+                // Route 2: Explicit HTML capture="..." -> Camera / Camcorder directly
+                if (prompt.capture != FilePrompt.Capture.NONE) {
+                    if (spec.acceptsImages) {
+                        startCameraOrVideoCaptureFlow(prompt, result, false);
+                        return result;
+                    }
+                    if (spec.acceptsVideos) {
+                        startCameraOrVideoCaptureFlow(prompt, result, true);
                         return result;
                     }
                 }
 
-                // Case 3: Standard single/multiple photo or document picker
-                app.setPendingFileUpload(prompt, result, null);
-                launchStandardFilePicker(prompt, result);
+                // Route 3: Non-visual document-only prompt (e.g. accept=".pdf,.json") -> Files directly
+                if (!spec.acceptsImages && !spec.acceptsVideos) {
+                    app.setPendingFileUpload(prompt, result, null);
+                    launchIntentCandidatesOrDismiss(buildDocumentPickerIntents(prompt, spec), prompt, result);
+                    return result;
+                }
+
+                // Route 4: All visual / mixed / */* prompts (including antigravity.google.com!) ->
+                // Clean native dark "Attach to Antigravity" bottom sheet (Photos, Camera, Video, Files & Drive)
+                mainHandler.post(() -> showAttachBottomSheet(prompt, result, spec));
                 return result;
             }
         };
@@ -3340,9 +4019,13 @@ public class MainActivity extends AppCompatActivity {
                 .build();
             app.getWebExecutor().fetch(req).accept(
                 response -> {
-                    if (response != null) {
+                    if (response != null && response.statusCode >= 200 && response.statusCode < 300) {
                         handleExternalDownload(response);
                     } else {
+                        if (response != null && response.body != null) {
+                            final InputStream strayBody = response.body;
+                            app.getBackgroundExecutor().execute(() -> closeQuietly(strayBody));
+                        }
                         postToast("Could not save image");
                     }
                 },
@@ -3373,21 +4056,23 @@ public class MainActivity extends AppCompatActivity {
             && (lockOverlay == null || lockOverlay.getVisibility() != View.VISIBLE);
     }
 
-    private void showTrackedPromptDialog(
+    @NonNull
+    private ActivePromptHandle showTrackedPromptDialog(
         @NonNull Dialog dialog,
         @Nullable GeckoSession.PromptDelegate.BasePrompt prompt,
         @Nullable GeckoResult<GeckoSession.PromptDelegate.PromptResponse> result
     ) {
-        showTrackedPromptDialog(dialog, prompt, result, null);
+        return showTrackedPromptDialog(dialog, prompt, result, null);
     }
 
-    private void showTrackedPromptDialog(
+    @NonNull
+    private ActivePromptHandle showTrackedPromptDialog(
         @NonNull Dialog dialog,
         @Nullable GeckoSession.PromptDelegate.BasePrompt prompt,
         @Nullable GeckoResult<GeckoSession.PromptDelegate.PromptResponse> result,
         @Nullable boolean[] suppressDismissCompletionFlag
     ) {
-        ActivePromptHandle handle = new ActivePromptHandle(dialog, prompt, result);
+        ActivePromptHandle handle = new ActivePromptHandle(dialog, prompt, result, suppressDismissCompletionFlag);
         activePrompts.add(handle);
 
         dialog.setOnDismissListener(d -> {
@@ -3425,10 +4110,12 @@ public class MainActivity extends AppCompatActivity {
             dialog.show();
         } catch (Exception ex) {
             activePrompts.remove(handle);
-            if (prompt != null && result != null) {
+            boolean suppress = suppressDismissCompletionFlag != null && suppressDismissCompletionFlag[0];
+            if (!suppress && prompt != null && result != null) {
                 dismissPromptSafely(prompt, result);
             }
         }
+        return handle;
     }
 
     private void dismissAllActivePrompts(boolean completeResults) {
@@ -3441,7 +4128,8 @@ public class MainActivity extends AppCompatActivity {
                 }
             } catch (Exception ignored) {
             }
-            if (completeResults && h.prompt != null && h.result != null) {
+            boolean suppressed = h.suppressDismissCompletionFlag != null && h.suppressDismissCompletionFlag[0];
+            if (completeResults && !suppressed && h.prompt != null && h.result != null) {
                 dismissPromptSafely(h.prompt, h.result);
             }
         }

@@ -2,6 +2,25 @@
 
 All notable changes to Antigravity for Android are documented in this file.
 
+## [1.3.3] - 2026-12-18 (`com.antigravity.app`, `versionCode 3`)
+
+### Fixed & Improved
+- **Native Dark "Attach to Antigravity" Bottom Sheet & Photo Picker**:
+  - Replaced single-mode picker routing with a zero-dependency native dark bottom sheet (`Photos & Videos`, `Take Photo`, `Record Video`, `Files & Drive`) for image, visual, mixed, and `*/*` file prompts while keeping `FOLDER`, explicit `capture`, and document-only prompts direct.
+  - Enabled Android Photo Picker (`ACTION_PICK_IMAGES`) on Android 13+ (API 33+) and backported Android 11–12 (`SdkExtensions.getExtensionVersion(Build.VERSION_CODES.R) >= 2`), omitting `setType()` on mixed visual prompts so both photos and videos appear, with clean API 26–32 fallbacks and `canResolveIntent` camera availability checks.
+- **UI-Thread `FilePrompt.confirm()` & Active Session Ordering**:
+  - Moved `FilePrompt.confirm()` onto the main UI thread (leaving only `Type.FOLDER` off-UI-thread) to eliminate unsynchronized `PromptStorage.mPrompts` / `BasePrompt` thread races in GeckoView 153, ensuring `displayed.setActive(true)` before `confirm()` and `80ms` deferred composer focus restoration.
+- **Samsung / Android HEIC & HEIF Auto-Transcode**:
+  - Automatically transcodes `.heic` / `.heif` images to JPEG (API 28+ `ImageDecoder` software allocator, max `4096px` long edge, OOM `sampleSize=2` retry, JPEG quality 92, temporary `.heic` cleanup) off the UI thread so web uploads and previews work reliably in GeckoView 153.
+- **Accurate File Extension & Magic-Byte MIME Detection**:
+  - Normalized extensions to lowercase and validated trailing extensions against a comprehensive MIME map (fixing files with dots in their basename like `v1.3.3.screenshot`) with 32-byte header magic-byte sniffing (`PNG`, `JPEG`, `GIF`, `WEBP`, `HEIC`/`HEIF`, `PDF`, `MP4`) so GeckoView's `File.createFromFileName` assigns accurate DOM `file.type`.
+- **Google Drive Virtual Documents, `ClipData`, Camera & Handoff Reliability**:
+  - Added `getStreamTypes()` + `openTypedAssetFileDescriptor()` fallback for virtual Drive documents, fixed `ClipData` fallback ordering, and added partial-failure feedback (`"Could not attach X of Y files"`).
+  - Fixed chained camera permission-to-launch 600ms stranded-flow cancellation race via `AntigravityApp.markInternalActivityPaused()` / `wasInternalActivityPausedOnce()`.
+  - Prevented picker-handoff prompt wedging via `ActivePromptHandle` dismissal tracking.
+  - Added camera inline `Bitmap` extra (`"data"`) fallback to JPEG and a strict HTTP `2xx` status guard on authenticated long-press image saves.
+  - Added unified `FileAcceptSpec` MIME parser supporting `.webp`, `.gif`, `.heic`, `.heif`, `.avif`, `.svg`, and blank `mimeTypes=[""]` prompts.
+
 ## [1.3.2] - 2026-12-14 (`com.antigravity.app`, `versionCode 2`)
 
 ### Fixed & Improved

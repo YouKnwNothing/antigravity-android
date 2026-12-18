@@ -28,20 +28,20 @@ Official pre-built release APKs published under `com.antigravity.app` are signed
 Verify signature authenticity and certificate fingerprint using Android SDK `apksigner`:
 
 ```bash
-apksigner verify --verbose --print-certs Antigravity-App-v1.3.2-release.apk
+apksigner verify --verbose --print-certs Antigravity-App-v1.3.3-release.apk
 ```
 
-Verify file integrity (`v1.3.2` release APK):
+Verify file integrity (`v1.3.3` release APK):
 
 ```bash
-# Expected: 7460380ad0100522e7afa82b81d7df77d8ee4eedcb166cff26ef845ec90cf17d
-sha256sum Antigravity-App-v1.3.2-release.apk
+# Expected: 8200637c2b9f01477ac958b1bd6ca2948a0d06a024c88a287a23ec4396fdfe01
+sha256sum Antigravity-App-v1.3.3-release.apk
 ```
 
 Verify 4KB / 16KB ELF alignment:
 
 ```bash
-zipalign -c -v -P 16 4 Antigravity-App-v1.3.2-release.apk
+zipalign -c -v -P 16 4 Antigravity-App-v1.3.3-release.apk
 ```
 
 ## Reporting a Vulnerability

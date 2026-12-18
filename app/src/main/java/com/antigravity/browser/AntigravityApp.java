@@ -84,6 +84,7 @@ public class AntigravityApp extends Application {
     private static volatile boolean sHardwareSealFailed = false;
     private static boolean sInternalFlowActive = false;
     private static boolean sPendingInternalActivity = false;
+    private static boolean sInternalActivityPausedOnce = false;
     private static long sInternalFlowStartedAt = 0L;
 
     // Deferred notification click tag (executed ONLY after unlock!)
@@ -610,6 +611,24 @@ public class AntigravityApp extends Application {
 
     public synchronized void setPendingInternalActivity(boolean pending) {
         sPendingInternalActivity = pending;
+        sInternalActivityPausedOnce = false;
+    }
+
+    public synchronized void markInternalActivityLaunched() {
+        sInternalFlowActive = true;
+        sPendingInternalActivity = true;
+        sInternalActivityPausedOnce = false;
+        sInternalFlowStartedAt = SystemClock.elapsedRealtime();
+    }
+
+    public synchronized void markInternalActivityPaused() {
+        if (sPendingInternalActivity) {
+            sInternalActivityPausedOnce = true;
+        }
+    }
+
+    public synchronized boolean wasInternalActivityPausedOnce() {
+        return sInternalActivityPausedOnce;
     }
 
     // Pending Android runtime permissions callback
