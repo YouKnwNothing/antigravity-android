@@ -10,6 +10,7 @@ import android.app.TimePickerDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.ContentResolver;
+import android.content.ContentUris;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
@@ -22,6 +23,9 @@ import android.graphics.Color;
 import android.graphics.ImageDecoder;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -33,11 +37,16 @@ import android.os.ext.SdkExtensions;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.text.InputType;
+import android.text.TextUtils;
+import android.text.format.DateUtils;
+import android.text.format.Formatter;
 import android.util.Base64;
 import android.util.Base64InputStream;
 import android.util.Log;
 import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
 import android.view.LayoutInflater;
+import android.view.MenuItem;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
@@ -50,6 +59,7 @@ import android.widget.Button;
 import android.widget.CheckedTextView;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -80,10 +90,14 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.SequenceInputStream;
 import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Calendar;
 import java.util.Collections;
+import java.util.Date;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -107,25 +121,34 @@ public class MainActivity extends AppCompatActivity {
     private static final String START_URL = AntigravityApp.START_URL;
     private static final String APP_PREFS = "ag_app_prefs";
     private static final String PREF_NOTIF_PERM_REQUESTED = "notif_perm_requested";
+    private static final String PREF_KEEP_SCREEN_AWAKE = "keep_screen_awake";
+    private static final String ARTIFACT_SUBDIR = "Antigravity";
+    private static final String ACTION_SAVE_ARTIFACT = "com.antigravity.action.SAVE_ARTIFACT";
     private static final String BIOMETRIC_FRAGMENT_TAG = "androidx.biometric.BiometricFragment";
     private static final String ACTION_PICK_IMAGES_COMPAT = "android.provider.action.PICK_IMAGES";
     private static final String EXTRA_PICK_IMAGES_MAX_COMPAT = "android.provider.extra.PICK_IMAGES_MAX";
     private static final long RELOCK_TIMEOUT_MS = 60_000L;
     private static final long ATTACHING_PILL_DELAY_MS = 150L;
+    private static final long DOWNLOAD_PILL_AUTO_HIDE_MS = 4500L;
+    private static final long AUTO_RECONNECT_DEBOUNCE_MS = 800L;
+    private static final long DOWNLOAD_READ_TIMEOUT_MS = 120_000L;
     private static final long STRANDED_FLOW_CLEANUP_DELAY_MS = 600L;
     private static final long POST_UPLOAD_FOCUS_DELAY_MS = 80L;
     private static final long MAX_DATA_URI_BYTES = 100L * 1024L * 1024L;
+    private static final int DOWNLOAD_SNIFF_PEEK_BYTES = 4096;
+    private static final int MAX_FILENAME_CHARS = 140;
+    private static final int BOTTOM_SHEET_MAX_WIDTH_DP = 560;
     private static final int MAX_PHOTO_PICKER_ITEMS = 50;
     private static final int MAX_CONTEXT_TITLE_CHARS = 80;
     private static final int MAX_HEIC_TRANSCODE_EDGE = 4096;
     private static final int HEIC_JPEG_QUALITY = 92;
     private static final int BG_DARK_COLOR = Color.parseColor("#0A0A0D");
     private static final Pattern CD_FILENAME_STAR = Pattern.compile(
-        "filename\\*\\s*=\\s*(?:UTF-8''|utf-8'')?\"?([^;\"]+)\"?",
+        "(?:^|[;\\s])filename\\*\\s*=\\s*\"?(?:[^';\\s]*'[^';\\s]*')?([^;\"]+)\"?",
         Pattern.CASE_INSENSITIVE
     );
     private static final Pattern CD_FILENAME = Pattern.compile(
-        "filename\\s*=\\s*\"?([^\";]+)\"?",
+        "(?:^|[;\\s])filename\\s*=\\s*(?:\"((?:\\\\.|[^\"\\\\])*)\"|([^;\\s]+))",
         Pattern.CASE_INSENSITIVE
     );
 
@@ -198,6 +221,97 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
+    private static final class SavedArtifactItem {
+        @NonNull final Uri uri;
+        @NonNull final String name;
+        @NonNull final String mimeType;
+        final long sizeBytes;
+        final long modifiedMs;
+        @Nullable final File backingFile;
+
+        SavedArtifactItem(
+            @NonNull Uri uri,
+            @NonNull String name,
+            @NonNull String mimeType,
+            long sizeBytes,
+            long modifiedMs,
+            @Nullable File backingFile
+        ) {
+            this.uri = uri;
+            this.name = name;
+            this.mimeType = mimeType;
+            this.sizeBytes = sizeBytes;
+            this.modifiedMs = modifiedMs;
+            this.backingFile = backingFile;
+        }
+    }
+
+    private static final class SniffedContent {
+        @NonNull final String ext;
+        @NonNull final String mimeType;
+        final boolean isText;
+
+        SniffedContent(@NonNull String ext, @NonNull String mimeType, boolean isText) {
+            this.ext = ext;
+            this.mimeType = mimeType;
+            this.isText = isText;
+        }
+    }
+
+    /**
+     * Subclasses GeckoView's BasicSelectionActionDelegate (keeping external actions disabled!) to add a
+     * native 1-tap "Save file" action right inside Android's text-selection floating toolbar.
+     */
+    private final class AntigravitySelectionActionDelegate extends BasicSelectionActionDelegate {
+        AntigravitySelectionActionDelegate(@NonNull Activity activity) {
+            super(activity);
+            enableExternalActions(false);
+        }
+
+        @NonNull
+        @Override
+        protected String[] getAllActions() {
+            String[] base = super.getAllActions();
+            String[] combined = Arrays.copyOf(base, base.length + 1);
+            combined[base.length] = ACTION_SAVE_ARTIFACT;
+            return combined;
+        }
+
+        @Override
+        protected boolean isActionAvailable(@NonNull String id) {
+            if (ACTION_SAVE_ARTIFACT.equals(id)) {
+                return mSelection != null
+                    && mSelection.text != null
+                    && !mSelection.text.trim().isEmpty()
+                    && (mSelection.flags & GeckoSession.SelectionActionDelegate.FLAG_IS_PASSWORD) == 0;
+            }
+            return super.isActionAvailable(id);
+        }
+
+        @Override
+        protected void prepareAction(@NonNull String id, @NonNull MenuItem item) {
+            if (ACTION_SAVE_ARTIFACT.equals(id)) {
+                item.setTitle("Save file");
+                return;
+            }
+            super.prepareAction(id, item);
+        }
+
+        @Override
+        protected boolean performAction(@NonNull String id, @NonNull MenuItem item) {
+            if (ACTION_SAVE_ARTIFACT.equals(id)) {
+                if (mSelection != null && mSelection.text != null && !mSelection.text.trim().isEmpty()) {
+                    final String selectedText = mSelection.text;
+                    clearSelection();
+                    mainHandler.post(() -> showSaveArtifactDialog(selectedText));
+                    return true;
+                }
+                return false;
+            }
+            return super.performAction(id, item);
+        }
+    }
+
     private AntigravityApp app;
     private View rootContainer;
     private GeckoView geckoView;
@@ -219,6 +333,16 @@ public class MainActivity extends AppCompatActivity {
     private View tamperOverlay;
     private View attachingPill;
     private TextView attachingPillText;
+    private View downloadPill;
+    private TextView downloadPillText;
+    private TextView downloadPillOpen;
+    private TextView downloadPillAll;
+    @Nullable
+    private Uri lastSavedUri;
+    @Nullable
+    private String lastSavedFileName;
+    @Nullable
+    private String lastSavedMime;
     private TextView errorTitleView;
     private TextView errorMessageView;
 
@@ -226,7 +350,14 @@ public class MainActivity extends AppCompatActivity {
     @Nullable
     private Runnable pendingShowPillRunnable;
     @Nullable
+    private Runnable pendingHideDownloadPillRunnable;
+    @Nullable
     private Runnable strandedFlowCleanupRunnable;
+    @Nullable
+    private Runnable autoReconnectRunnable;
+    @Nullable
+    private ConnectivityManager.NetworkCallback networkCallback;
+    private boolean networkCallbackRegistered = false;
 
     // Eagerly initialized in onCreate() so BiometricViewModel rebinds across Activity recreations
     @Nullable
@@ -256,10 +387,9 @@ public class MainActivity extends AppCompatActivity {
         app = (AntigravityApp) getApplication();
         app.setActiveActivity(this);
 
-        // Keep screen awake + prevent Recents thumbnails and unauthorized screen capture (FLAG_SECURE)
-        getWindow().addFlags(
-            WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON | WindowManager.LayoutParams.FLAG_SECURE
-        );
+        // Prevent Recents thumbnails & unauthorized screen capture (FLAG_SECURE) + apply persisted Keep Screen Awake
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        applyKeepScreenAwake(isKeepScreenAwakeEnabled(), false);
 
         // Dark system bars + unified edge-to-edge across Android 8–16
         configureSystemBars();
@@ -278,11 +408,33 @@ public class MainActivity extends AppCompatActivity {
         tamperOverlay = findViewById(R.id.tamper_overlay);
         attachingPill = findViewById(R.id.attaching_pill);
         attachingPillText = findViewById(R.id.attaching_pill_text);
+        downloadPill = findViewById(R.id.download_pill);
+        downloadPillText = findViewById(R.id.download_pill_text);
+        downloadPillOpen = findViewById(R.id.download_pill_open);
+        downloadPillAll = findViewById(R.id.download_pill_all);
         errorTitleView = findViewById(R.id.error_title);
         errorMessageView = findViewById(R.id.error_message);
         Button retryButton = findViewById(R.id.retry_button);
         Button unlockButton = findViewById(R.id.unlock_button);
         Button closeTamperButton = findViewById(R.id.close_tamper_button);
+
+        if (downloadPillOpen != null) {
+            downloadPillOpen.setOnClickListener(v -> {
+                Uri uri = lastSavedUri;
+                String name = lastSavedFileName;
+                String mime = lastSavedMime;
+                hideDownloadPill();
+                if (uri != null && name != null && mime != null) {
+                    openSavedArtifact(uri, name, mime);
+                }
+            });
+        }
+        if (downloadPillAll != null) {
+            downloadPillAll.setOnClickListener(v -> {
+                hideDownloadPill();
+                showSavedArtifactsSheet();
+            });
+        }
 
         // Register Back navigation BEFORE tamper check so Back on tamper_overlay always calls finishAndRemoveTask()
         setupBackNavigation();
@@ -320,8 +472,9 @@ public class MainActivity extends AppCompatActivity {
             triggerBiometricUnlock();
         });
 
-        // Queue any notification tap tag WITHOUT executing n.click() until app is unlocked!
+        // Queue any notification tap tag & dynamic launcher shortcut action WITHOUT executing until unlocked!
         queueNotificationClickIntent(getIntent());
+        handleIncomingShortcutIntent(getIntent(), false);
 
         // Enforce cold-start biometric / PIN lock BEFORE attaching or revealing GeckoView
         if (!app.isUnlocked()) {
@@ -338,25 +491,7 @@ public class MainActivity extends AppCompatActivity {
         configureSessionDelegates(geckoSession);
         geckoView.setSession(geckoSession);
 
-        retryButton.setOnClickListener(v -> {
-            if (!app.isUnlocked() || geckoSession == null) return;
-            errorOverlay.setVisibility(View.GONE);
-            loadingOverlay.setVisibility(View.VISIBLE);
-            if (!geckoSession.isOpen()) {
-                // Must releaseSession() BEFORE open() so GeckoView re-binds a live SurfaceInfo!
-                geckoView.releaseSession();
-                geckoSession.open(app.getGeckoRuntime());
-                geckoView.coverUntilFirstPaint(BG_DARK_COLOR);
-                geckoView.setSession(geckoSession);
-                app.clearSessionInitialized();
-            }
-            if (app.isSessionInitialized() && app.hasLoadedOnce()) {
-                geckoSession.reload();
-            } else {
-                app.markSessionInitialized();
-                geckoSession.loadUri(app.getLastAntigravityUrl());
-            }
-        });
+        retryButton.setOnClickListener(v -> performRetryLoad());
 
         if (app.hasLoadedOnce() && !app.needsRecovery() && app.isSessionInitialized()) {
             // Instant resume without splash flash when returning to an already-live session
@@ -375,6 +510,7 @@ public class MainActivity extends AppCompatActivity {
 
         // Retry hardware seal cleanly if a transient failure happened on an earlier run
         app.runHardwareSealCheckAsync();
+        registerNetworkReconnectCallback();
 
         boolean hasActiveBiometricFragment =
             getSupportFragmentManager().findFragmentByTag(BIOMETRIC_FRAGMENT_TAG) != null;
@@ -388,7 +524,7 @@ public class MainActivity extends AppCompatActivity {
         if (app.isInternalFlowActive()) {
             if (!app.hasPendingInternalActivity()) {
                 app.setLastBackgroundedAt(0L);
-            } else {
+            } else if (!isInMultiWindowMode()) {
                 long startedAt = app.getInternalFlowStartedAt();
                 if (startedAt > 0L
                     && (SystemClock.elapsedRealtime() - startedAt) > effectiveRelockMs
@@ -445,28 +581,7 @@ public class MainActivity extends AppCompatActivity {
                     geckoView.setVisibility(View.VISIBLE);
                 }
             } else if (app.wasInternalActivityPausedOnce()) {
-                strandedFlowCleanupRunnable = () -> {
-                    strandedFlowCleanupRunnable = null;
-                    if (isFinishing() || isDestroyed() || isInMultiWindowMode() || !hasWindowFocus()) {
-                        return;
-                    }
-                    if (app.isInternalFlowActive()
-                        && app.hasPendingInternalActivity()
-                        && app.wasInternalActivityPausedOnce()) {
-                        long startedAt = app.getInternalFlowStartedAt();
-                        dismissStrandedInternalFlows();
-                        long effectiveRelockMs = app.isHardwareSealFailed() ? 0L : RELOCK_TIMEOUT_MS;
-                        if (startedAt > 0L
-                            && (SystemClock.elapsedRealtime() - startedAt) > effectiveRelockMs
-                            && SecurityGuard.canAuthenticate(this)) {
-                            lockAppNow(true);
-                        } else if (app.isUnlocked() && geckoView != null) {
-                            geckoView.setVisibility(View.VISIBLE);
-                            restoreComposerFocus();
-                        }
-                    }
-                };
-                mainHandler.postDelayed(strandedFlowCleanupRunnable, STRANDED_FLOW_CLEANUP_DELAY_MS);
+                scheduleStrandedFlowCleanup();
             }
         } else if (app.isUnlocked() && geckoView != null) {
             geckoView.setVisibility(View.VISIBLE);
@@ -478,6 +593,36 @@ public class MainActivity extends AppCompatActivity {
                 activeSession.setActive(true);
             }
             restoreComposerFocus();
+        }
+    }
+
+    private void scheduleStrandedFlowCleanup() {
+        cancelStrandedFlowCleanup();
+        strandedFlowCleanupRunnable = () -> {
+            strandedFlowCleanupRunnable = null;
+            if (isFinishing() || isDestroyed() || isInMultiWindowMode() || !hasWindowFocus()) {
+                return;
+            }
+            runStrandedFlowCleanupIfPending();
+        };
+        mainHandler.postDelayed(strandedFlowCleanupRunnable, STRANDED_FLOW_CLEANUP_DELAY_MS);
+    }
+
+    private void runStrandedFlowCleanupIfPending() {
+        if (app.isInternalFlowActive()
+            && app.hasPendingInternalActivity()
+            && app.wasInternalActivityPausedOnce()) {
+            long startedAt = app.getInternalFlowStartedAt();
+            dismissStrandedInternalFlows();
+            long effectiveRelockMs = app.isHardwareSealFailed() ? 0L : RELOCK_TIMEOUT_MS;
+            if (startedAt > 0L
+                && (SystemClock.elapsedRealtime() - startedAt) > effectiveRelockMs
+                && SecurityGuard.canAuthenticate(this)) {
+                lockAppNow(true);
+            } else if (app.isUnlocked() && geckoView != null) {
+                geckoView.setVisibility(View.VISIBLE);
+                restoreComposerFocus();
+            }
         }
     }
 
@@ -495,6 +640,8 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onStop() {
         cancelStrandedFlowCleanup();
+        cancelAutoReconnect();
+        unregisterNetworkReconnectCallback();
         if (!biometricPromptInFlight && !isChangingConfigurations()) {
             userDismissedBiometric = false;
         }
@@ -511,7 +658,27 @@ public class MainActivity extends AppCompatActivity {
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
-        if (hasFocus && canFocusGeckoViewNow()) {
+        if (!hasFocus || integrityFailed || isFinishing() || isDestroyed()) {
+            return;
+        }
+        // Fix #137 #1: If notification shade / heads-up / pop-up stole focus at t=600ms, re-arm or run
+        // stranded-flow cleanup now that focus returned so GeckoView can NEVER stay permanently INVISIBLE!
+        if (app.isInternalFlowActive()
+            && app.hasPendingInternalActivity()
+            && app.wasInternalActivityPausedOnce()
+            && strandedFlowCleanupRunnable == null
+            && !isInMultiWindowMode()) {
+            long startedAt = app.getInternalFlowStartedAt();
+            long effectiveRelockMs = app.isHardwareSealFailed() ? 0L : RELOCK_TIMEOUT_MS;
+            if (startedAt > 0L && (SystemClock.elapsedRealtime() - startedAt) > effectiveRelockMs) {
+                runStrandedFlowCleanupIfPending();
+            } else {
+                scheduleStrandedFlowCleanup();
+            }
+        }
+        // Android 10–16 requires window focus for ClipboardManager.getPrimaryClip() on Save Clipboard shortcut!
+        dispatchPendingShortcutActionIfReady();
+        if (canFocusGeckoViewNow()) {
             restoreComposerFocus();
         }
     }
@@ -522,9 +689,15 @@ public class MainActivity extends AppCompatActivity {
         setIntent(intent);
         if (integrityFailed) return;
 
-        // If user re-launched from home screen icon (singleTask) while a child picker/dialog was abandoned, clean up
-        // and preserve the original flow start timestamp so 60s auto-relock cannot be bypassed!
-        if (intent != null && Intent.ACTION_MAIN.equals(intent.getAction())) {
+        // If user re-launched from home screen icon or launcher shortcut (singleTask) while a child picker/dialog
+        // was abandoned, clean up and preserve the original flow start timestamp so 60s auto-relock cannot be bypassed!
+        String action = intent != null ? intent.getAction() : null;
+        boolean isLauncherOrShortcut = Intent.ACTION_MAIN.equals(action)
+            || AntigravityApp.ACTION_OPEN_ARTIFACTS.equals(action)
+            || AntigravityApp.ACTION_SAVE_CLIPBOARD.equals(action)
+            || AntigravityApp.ACTION_RELOAD.equals(action)
+            || AntigravityApp.ACTION_LOCK_NOW.equals(action);
+        if (isLauncherOrShortcut) {
             if (app.isInternalFlowActive() || app.hasPendingInternalActivity() || app.getPendingFilePrompt() != null) {
                 long startedAt = app.getInternalFlowStartedAt();
                 dismissStrandedInternalFlows();
@@ -542,18 +715,23 @@ public class MainActivity extends AppCompatActivity {
         }
 
         queueNotificationClickIntent(intent);
+        handleIncomingShortcutIntent(intent, true);
 
-        // Dispatch notification click immediately ONLY if Activity is already STARTED & unlocked;
+        // Dispatch notification click & queued shortcuts immediately ONLY if Activity is already STARTED & unlocked;
         // otherwise onStart() will run the 60s relock check FIRST before dispatching!
         if (getLifecycle().getCurrentState().isAtLeast(Lifecycle.State.STARTED) && app.isUnlocked()) {
             dispatchPendingNotificationClick();
+            dispatchPendingShortcutActionIfReady();
         }
     }
 
     @Override
     protected void onDestroy() {
         cancelAttachingPillTimer();
+        cancelDownloadPillTimer();
         cancelStrandedFlowCleanup();
+        cancelAutoReconnect();
+        unregisterNetworkReconnectCallback();
         biometricPromptInFlight = false;
         app.clearActiveActivity(this);
 
@@ -625,6 +803,8 @@ public class MainActivity extends AppCompatActivity {
 
     private void applyLockedMask(boolean locked) {
         if (locked) {
+            hideDownloadPill();
+            dismissAllActivePrompts(true);
             if (geckoView != null) {
                 geckoView.clearFocus();
                 geckoView.setVisibility(View.INVISIBLE);
@@ -650,6 +830,7 @@ public class MainActivity extends AppCompatActivity {
     private void lockAppNow(boolean promptBiometrics) {
         app.setUnlocked(false);
         userDismissedBiometric = false;
+        hideDownloadPill();
         dismissAllActivePrompts(true);
         closePopupSession(true);
         applyLockedMask(true);
@@ -685,6 +866,7 @@ public class MainActivity extends AppCompatActivity {
             }
         }
         dispatchPendingNotificationClick();
+        dispatchPendingShortcutActionIfReady();
         requestNotificationsPermissionIfNeeded();
     }
 
@@ -873,6 +1055,186 @@ public class MainActivity extends AppCompatActivity {
         if (pendingShowPillRunnable != null) {
             mainHandler.removeCallbacks(pendingShowPillRunnable);
             pendingShowPillRunnable = null;
+        }
+    }
+
+    private void showDownloadSavedPill(
+        @NonNull Uri savedUri,
+        @NonNull String fileName,
+        @NonNull String mimeType
+    ) {
+        if (isFinishing() || isDestroyed() || !app.isUnlocked() || isBlockingOverlayVisible()) {
+            return;
+        }
+        cancelDownloadPillTimer();
+        lastSavedUri = savedUri;
+        lastSavedFileName = fileName;
+        lastSavedMime = mimeType;
+        if (downloadPillText != null) {
+            downloadPillText.setText("Saved " + fileName);
+        }
+        if (downloadPill != null) {
+            downloadPill.setVisibility(View.VISIBLE);
+        }
+        performConfirmHaptic();
+        pendingHideDownloadPillRunnable = this::hideDownloadPill;
+        mainHandler.postDelayed(pendingHideDownloadPillRunnable, DOWNLOAD_PILL_AUTO_HIDE_MS);
+    }
+
+    private void hideDownloadPill() {
+        cancelDownloadPillTimer();
+        if (downloadPill != null) {
+            downloadPill.setVisibility(View.GONE);
+        }
+    }
+
+    private void cancelDownloadPillTimer() {
+        if (pendingHideDownloadPillRunnable != null) {
+            mainHandler.removeCallbacks(pendingHideDownloadPillRunnable);
+            pendingHideDownloadPillRunnable = null;
+        }
+    }
+
+    private void performConfirmHaptic() {
+        if (rootContainer == null || isFinishing() || isDestroyed()) return;
+        try {
+            int constant = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                ? HapticFeedbackConstants.CONFIRM
+                : HapticFeedbackConstants.VIRTUAL_KEY;
+            rootContainer.performHapticFeedback(constant);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private boolean isKeepScreenAwakeEnabled() {
+        return getSharedPreferences(APP_PREFS, MODE_PRIVATE).getBoolean(PREF_KEEP_SCREEN_AWAKE, true);
+    }
+
+    private void applyKeepScreenAwake(boolean enabled, boolean persist) {
+        if (persist) {
+            getSharedPreferences(APP_PREFS, MODE_PRIVATE)
+                .edit()
+                .putBoolean(PREF_KEEP_SCREEN_AWAKE, enabled)
+                .apply();
+        }
+        Window w = getWindow();
+        if (w != null) {
+            if (enabled) {
+                w.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            } else {
+                w.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            }
+        }
+    }
+
+    private void performRetryLoad() {
+        if (!app.isUnlocked() || geckoSession == null || isFinishing() || isDestroyed()) return;
+        errorOverlay.setVisibility(View.GONE);
+        loadingOverlay.setVisibility(View.VISIBLE);
+        if (!geckoSession.isOpen()) {
+            // Must releaseSession() BEFORE open() so GeckoView re-binds a live SurfaceInfo!
+            geckoView.releaseSession();
+            geckoSession.open(app.getGeckoRuntime());
+            geckoView.coverUntilFirstPaint(BG_DARK_COLOR);
+            geckoView.setSession(geckoSession);
+            app.clearSessionInitialized();
+        }
+        if (app.isSessionInitialized() && app.hasLoadedOnce()) {
+            geckoSession.reload();
+        } else {
+            app.markSessionInitialized();
+            geckoSession.loadUri(app.getLastAntigravityUrl());
+        }
+    }
+
+    private void performReloadCurrentPage() {
+        if (!app.isUnlocked() || isFinishing() || isDestroyed()) return;
+        if (errorOverlay != null && errorOverlay.getVisibility() == View.VISIBLE) {
+            performRetryLoad();
+            return;
+        }
+        GeckoSession target = getDisplayedSession();
+        if (target != null && target.isOpen()) {
+            target.reload();
+            postToast("Reloading...");
+        } else {
+            performRetryLoad();
+        }
+    }
+
+    private void registerNetworkReconnectCallback() {
+        if (networkCallbackRegistered) return;
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return;
+            if (networkCallback == null) {
+                networkCallback = new ConnectivityManager.NetworkCallback() {
+                    @Override
+                    public void onCapabilitiesChanged(
+                        @NonNull Network network,
+                        @NonNull NetworkCapabilities caps
+                    ) {
+                        if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                            && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                            scheduleAutoReconnectIfOffline();
+                        }
+                    }
+                };
+            }
+            cm.registerDefaultNetworkCallback(networkCallback);
+            networkCallbackRegistered = true;
+        } catch (Exception ex) {
+            Log.d(TAG, "NetworkCallback register skipped: " + ex.getMessage());
+        }
+    }
+
+    private void unregisterNetworkReconnectCallback() {
+        if (!networkCallbackRegistered || networkCallback == null) return;
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm != null) {
+                cm.unregisterNetworkCallback(networkCallback);
+            }
+        } catch (Exception ignored) {
+        } finally {
+            networkCallbackRegistered = false;
+        }
+    }
+
+    private void scheduleAutoReconnectIfOffline() {
+        mainHandler.post(() -> {
+            if (isFinishing()
+                || isDestroyed()
+                || integrityFailed
+                || !app.isUnlocked()
+                || !getLifecycle().getCurrentState().isAtLeast(Lifecycle.State.STARTED)
+                || errorOverlay == null
+                || errorOverlay.getVisibility() != View.VISIBLE) {
+                return;
+            }
+            cancelAutoReconnect();
+            autoReconnectRunnable = () -> {
+                autoReconnectRunnable = null;
+                if (isFinishing()
+                    || isDestroyed()
+                    || integrityFailed
+                    || !app.isUnlocked()
+                    || !getLifecycle().getCurrentState().isAtLeast(Lifecycle.State.STARTED)
+                    || errorOverlay == null
+                    || errorOverlay.getVisibility() != View.VISIBLE) {
+                    return;
+                }
+                postToast("Back online — reconnecting...");
+                performRetryLoad();
+            };
+            mainHandler.postDelayed(autoReconnectRunnable, AUTO_RECONNECT_DEBOUNCE_MS);
+        });
+    }
+
+    private void cancelAutoReconnect() {
+        if (autoReconnectRunnable != null) {
+            mainHandler.removeCallbacks(autoReconnectRunnable);
+            autoReconnectRunnable = null;
         }
     }
 
@@ -1152,7 +1514,13 @@ public class MainActivity extends AppCompatActivity {
                     }
                     app.setPendingCaptureFile(null);
                     FileAcceptSpec spec = parseFileAcceptSpec(prompt);
-                    launchIntentCandidatesOrDismiss(buildDocumentPickerIntents(prompt, spec), prompt, res);
+                    if (spec.acceptsImages || spec.acceptsVideos) {
+                        postToast("Camera permission required — opening Photos");
+                        launchIntentCandidatesOrDismiss(buildPhotoPickerIntents(prompt, spec), prompt, res);
+                    } else {
+                        postToast("Camera permission required — opening Files");
+                        launchIntentCandidatesOrDismiss(buildDocumentPickerIntents(prompt, spec), prompt, res);
+                    }
                 }
             }
         );
@@ -1375,13 +1743,18 @@ public class MainActivity extends AppCompatActivity {
 
             if (allFailed) {
                 Toast.makeText(appContext, "Could not attach selected file", Toast.LENGTH_SHORT).show();
-            } else if (requestedCount > preparedUris.size()) {
-                int missed = requestedCount - preparedUris.size();
-                Toast.makeText(
-                    appContext,
-                    "Could not attach " + missed + " of " + requestedCount + " files",
-                    Toast.LENGTH_SHORT
-                ).show();
+            } else {
+                if (active != null) {
+                    active.performConfirmHaptic();
+                }
+                if (requestedCount > preparedUris.size()) {
+                    int missed = requestedCount - preparedUris.size();
+                    Toast.makeText(
+                        appContext,
+                        "Could not attach " + missed + " of " + requestedCount + " files",
+                        Toast.LENGTH_SHORT
+                    ).show();
+                }
             }
 
             mainHandler.postDelayed(() -> {
@@ -1875,10 +2248,24 @@ public class MainActivity extends AppCompatActivity {
                 return "md";
             case "text/csv":
                 return "csv";
+            case "text/plain":
+                return "txt";
+            case "text/html":
+                return "html";
+            case "text/css":
+                return "css";
+            case "application/xml":
+            case "text/xml":
+                return "xml";
+            case "text/javascript":
+            case "application/javascript":
+                return "js";
             case "application/pdf":
                 return "pdf";
             case "application/zip":
                 return "zip";
+            case "application/gzip":
+                return "gz";
             default:
                 return null;
         }
@@ -1934,6 +2321,78 @@ public class MainActivity extends AppCompatActivity {
         return MAX_PHOTO_PICKER_ITEMS;
     }
 
+    private void configureBottomSheetDialog(
+        @NonNull Dialog dialog,
+        @Nullable View scrim,
+        @Nullable View sheetRoot
+    ) {
+        Window w = dialog.getWindow();
+        if (w != null) {
+            WindowCompat.setDecorFitsSystemWindows(w, false);
+            w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            w.setStatusBarColor(Color.TRANSPARENT);
+            w.setNavigationBarColor(Color.TRANSPARENT);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                w.setNavigationBarContrastEnforced(false);
+                w.setStatusBarContrastEnforced(false);
+            }
+            WindowInsetsControllerCompat controller = WindowCompat.getInsetsController(w, w.getDecorView());
+            if (controller != null) {
+                controller.setAppearanceLightStatusBars(false);
+                controller.setAppearanceLightNavigationBars(false);
+            }
+            w.setGravity(Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+            w.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+        }
+
+        if (sheetRoot != null) {
+            int screenWidthPx = getResources().getDisplayMetrics().widthPixels;
+            int cappedWidthPx = Math.min(screenWidthPx, dpToPx(BOTTOM_SHEET_MAX_WIDTH_DP));
+            ViewGroup.LayoutParams lp = sheetRoot.getLayoutParams();
+            if (lp instanceof FrameLayout.LayoutParams) {
+                FrameLayout.LayoutParams flp = (FrameLayout.LayoutParams) lp;
+                flp.width = cappedWidthPx;
+                flp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+                sheetRoot.setLayoutParams(flp);
+            } else {
+                FrameLayout.LayoutParams flp = new FrameLayout.LayoutParams(
+                    cappedWidthPx,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL
+                );
+                sheetRoot.setLayoutParams(flp);
+            }
+
+            final int baseBottomPad = sheetRoot.getPaddingBottom();
+            ViewCompat.setOnApplyWindowInsetsListener(sheetRoot, (v, insets) -> {
+                Insets nav = insets.getInsets(
+                    WindowInsetsCompat.Type.navigationBars() | WindowInsetsCompat.Type.displayCutout()
+                );
+                v.setPadding(
+                    v.getPaddingLeft(),
+                    v.getPaddingTop(),
+                    v.getPaddingRight(),
+                    baseBottomPad + nav.bottom
+                );
+                return insets;
+            });
+        }
+
+        if (scrim != null) {
+            scrim.setOnClickListener(v -> dialog.cancel());
+        }
+    }
+
+    private void finalizeBottomSheetWindow(@NonNull Dialog dialog, @Nullable View sheetRoot) {
+        Window w = dialog.getWindow();
+        if (w != null) {
+            w.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+        }
+        if (sheetRoot != null) {
+            ViewCompat.requestApplyInsets(sheetRoot);
+        }
+    }
+
     private void showAttachBottomSheet(
         @NonNull GeckoSession.PromptDelegate.FilePrompt prompt,
         @NonNull GeckoResult<GeckoSession.PromptDelegate.PromptResponse> result,
@@ -1950,26 +2409,22 @@ public class MainActivity extends AppCompatActivity {
         dialog.setCancelable(true);
         dialog.setCanceledOnTouchOutside(true);
 
-        Window w = dialog.getWindow();
-        if (w != null) {
-            w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
-            w.setGravity(Gravity.BOTTOM);
-            w.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        }
-
-        // Apply nav-bar safe bottom inset padding so the sheet never overlaps 3-button or gesture nav
+        View scrim = sheetView.findViewById(R.id.attach_sheet_scrim);
         View sheetRoot = sheetView.findViewById(R.id.attach_sheet_root);
-        if (sheetRoot != null) {
-            final int baseBottomPad = sheetRoot.getPaddingBottom();
-            ViewCompat.setOnApplyWindowInsetsListener(sheetRoot, (v, insets) -> {
-                Insets nav = insets.getInsets(WindowInsetsCompat.Type.navigationBars());
-                v.setPadding(
-                    v.getPaddingLeft(),
-                    v.getPaddingTop(),
-                    v.getPaddingRight(),
-                    baseBottomPad + nav.bottom
-                );
-                return insets;
+        configureBottomSheetDialog(dialog, scrim, sheetRoot);
+
+        // Cap scroll height on short landscape / split-screen displays so header + options stay reachable
+        View scrollView = sheetView.findViewById(R.id.attach_sheet_scroll);
+        if (scrollView != null) {
+            int maxScrollHeight = Math.max(dpToPx(140), Math.round(getResources().getDisplayMetrics().heightPixels * 0.62f));
+            scrollView.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+                if (v.getHeight() > maxScrollHeight) {
+                    ViewGroup.LayoutParams slp = v.getLayoutParams();
+                    if (slp.height != maxScrollHeight) {
+                        slp.height = maxScrollHeight;
+                        v.setLayoutParams(slp);
+                    }
+                }
             });
         }
 
@@ -2018,12 +2473,11 @@ public class MainActivity extends AppCompatActivity {
             result,
             launchingExternalPicker
         );
-        if (w != null) {
-            w.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        }
+        finalizeBottomSheetWindow(dialog, sheetRoot);
 
         if (rowPhotos != null) {
             rowPhotos.setOnClickListener(v -> {
+                if (launchingExternalPicker[0]) return;
                 launchingExternalPicker[0] = true;
                 activePrompts.remove(sheetHandle);
                 dialog.dismiss();
@@ -2034,6 +2488,7 @@ public class MainActivity extends AppCompatActivity {
 
         if (rowCamera != null) {
             rowCamera.setOnClickListener(v -> {
+                if (launchingExternalPicker[0]) return;
                 launchingExternalPicker[0] = true;
                 activePrompts.remove(sheetHandle);
                 dialog.dismiss();
@@ -2043,6 +2498,7 @@ public class MainActivity extends AppCompatActivity {
 
         if (rowVideo != null) {
             rowVideo.setOnClickListener(v -> {
+                if (launchingExternalPicker[0]) return;
                 launchingExternalPicker[0] = true;
                 activePrompts.remove(sheetHandle);
                 dialog.dismiss();
@@ -2052,6 +2508,7 @@ public class MainActivity extends AppCompatActivity {
 
         if (rowFiles != null) {
             rowFiles.setOnClickListener(v -> {
+                if (launchingExternalPicker[0]) return;
                 launchingExternalPicker[0] = true;
                 activePrompts.remove(sheetHandle);
                 dialog.dismiss();
@@ -2350,6 +2807,10 @@ public class MainActivity extends AppCompatActivity {
     @Nullable
     private static String mapExtensionToMime(@NonNull MimeTypeMap mimeMap, @NonNull String ext) {
         if (ext.isEmpty()) return null;
+        // Override Android's MimeTypeMap mapping of ".ts" -> "video/mp2ts" so TypeScript artifacts open as text!
+        if ("ts".equals(ext) || "tsx".equals(ext)) {
+            return "text/plain";
+        }
         String mapped = mimeMap.getMimeTypeFromExtension(ext);
         if (mapped != null && !mapped.isEmpty()) {
             return mapped.toLowerCase(Locale.US);
@@ -2386,6 +2847,7 @@ public class MainActivity extends AppCompatActivity {
                 return "application/x-tar";
             case "md":
             case "markdown":
+                return "text/markdown";
             case "txt":
             case "log":
             case "yaml":
@@ -2399,7 +2861,15 @@ public class MainActivity extends AppCompatActivity {
             case "c":
             case "cpp":
             case "h":
+            case "sh":
+            case "sql":
+            case "toml":
+            case "ini":
+            case "env":
+            case "gradle":
                 return "text/plain";
+            case "css":
+                return "text/css";
             case "json":
                 return "application/json";
             case "csv":
@@ -2553,6 +3023,65 @@ public class MainActivity extends AppCompatActivity {
     }
 
     /**
+     * Captures launcher dynamic shortcut actions and strips the action from the Intent immediately so
+     * Activity recreation never replays it. Non-lock shortcuts are NEVER executed until app.isUnlocked()!
+     */
+    private void handleIncomingShortcutIntent(@Nullable Intent intent, boolean fromNewIntent) {
+        if (intent == null) return;
+        String action = intent.getAction();
+        if (action == null) return;
+        if (fromNewIntent && Intent.ACTION_MAIN.equals(action)) {
+            // Clear any stale cancelled locked shortcut so a normal launcher tap later doesn't replay it
+            app.setPendingShortcutAction(null);
+            return;
+        }
+        if (AntigravityApp.ACTION_LOCK_NOW.equals(action)) {
+            intent.setAction(Intent.ACTION_MAIN);
+            app.setPendingShortcutAction(null);
+            if (SecurityGuard.canAuthenticate(this)) {
+                if (fromNewIntent && getLifecycle().getCurrentState().isAtLeast(Lifecycle.State.STARTED)) {
+                    lockAppNow(true);
+                } else {
+                    lockAppNow(false);
+                }
+            } else {
+                postToast("Set up a device screen lock to use Lock Now");
+            }
+            return;
+        }
+        if (AntigravityApp.ACTION_OPEN_ARTIFACTS.equals(action)
+            || AntigravityApp.ACTION_SAVE_CLIPBOARD.equals(action)
+            || AntigravityApp.ACTION_RELOAD.equals(action)) {
+            intent.setAction(Intent.ACTION_MAIN);
+            app.setPendingShortcutAction(action);
+        }
+    }
+
+    private void dispatchPendingShortcutActionIfReady() {
+        if (integrityFailed || isFinishing() || isDestroyed() || !app.isUnlocked()) {
+            return;
+        }
+        String action = app.peekPendingShortcutAction();
+        if (action == null) return;
+
+        // Android 10–16 blocks ClipboardManager.getPrimaryClip() until our Activity has window focus!
+        if (AntigravityApp.ACTION_SAVE_CLIPBOARD.equals(action) && !hasWindowFocus()) {
+            return;
+        }
+
+        String consumed = app.consumePendingShortcutAction();
+        if (consumed == null) return;
+
+        if (AntigravityApp.ACTION_OPEN_ARTIFACTS.equals(consumed)) {
+            mainHandler.post(this::showSavedArtifactsSheet);
+        } else if (AntigravityApp.ACTION_SAVE_CLIPBOARD.equals(consumed)) {
+            mainHandler.post(this::triggerSaveClipboardArtifact);
+        } else if (AntigravityApp.ACTION_RELOAD.equals(consumed)) {
+            mainHandler.post(this::performReloadCurrentPage);
+        }
+    }
+
+    /**
      * Single-GeckoView popup session architecture: detaches main session cleanly and swaps the
      * single GeckoView onto an UNOPENED child GeckoSession (eliminating dual-GeckoView DecorView
      * IME inset hijacking, SurfaceView Z-order issues, and popup focus theft!).
@@ -2572,8 +3101,7 @@ public class MainActivity extends AppCompatActivity {
                 popupCanGoBack = false;
                 popupHasAllowedNavigation = isAllowedNetworkUrl(initialUri);
 
-                BasicSelectionActionDelegate popupSelDelegate = new BasicSelectionActionDelegate(this);
-                popupSelDelegate.enableExternalActions(false);
+                AntigravitySelectionActionDelegate popupSelDelegate = new AntigravitySelectionActionDelegate(this);
                 popup.setSelectionActionDelegate(popupSelDelegate);
                 popup.setPermissionDelegate(createPermissionDelegate());
                 popup.setPromptDelegate(createPromptDelegate());
@@ -2786,9 +3314,8 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void configureSessionDelegates(@NonNull GeckoSession session) {
-        // Explicit SelectionActionDelegate bound to THIS live Activity with external Web Search disabled
-        selectionActionDelegate = new BasicSelectionActionDelegate(this);
-        selectionActionDelegate.enableExternalActions(false);
+        // Explicit SelectionActionDelegate bound to THIS live Activity with 1-tap "Save file" & external search disabled
+        selectionActionDelegate = new AntigravitySelectionActionDelegate(this);
         session.setSelectionActionDelegate(selectionActionDelegate);
 
         // 1. History tracking stored in AntigravityApp (survives Activity recreation & blocks login swipe-back!)
@@ -3964,20 +4491,24 @@ public class MainActivity extends AppCompatActivity {
         List<String> actions = new ArrayList<>();
         List<Runnable> handlers = new ArrayList<>();
 
-        if (element.linkUri != null && !element.linkUri.trim().isEmpty()) {
-            final String link = element.linkUri.trim();
-            actions.add("Copy link");
-            handlers.add(() -> copyTextToClipboard("Link", link, "Link copied"));
-        }
         if (element.srcUri != null && !element.srcUri.trim().isEmpty()) {
             final String src = element.srcUri.trim();
-            String lowerSrc = src.toLowerCase(Locale.US);
+            final String lowerSrc = src.toLowerCase(Locale.US);
+            final String mediaHint = firstNonEmpty(element.altText, element.title);
+            final String saveLabel;
+            if (element.type == GeckoSession.ContentDelegate.ContextElement.TYPE_VIDEO) {
+                saveLabel = "Save video";
+            } else if (element.type == GeckoSession.ContentDelegate.ContextElement.TYPE_AUDIO) {
+                saveLabel = "Save audio";
+            } else {
+                saveLabel = "Save image";
+            }
             if (lowerSrc.startsWith("data:")) {
-                actions.add("Save image");
-                handlers.add(() -> saveDataUriToDownloads(src));
-            } else if (lowerSrc.startsWith("https://")) {
-                actions.add("Save image");
-                handlers.add(() -> downloadUrlWithGeckoCookies(src));
+                actions.add(saveLabel);
+                handlers.add(() -> saveDataUriToDownloads(src, mediaHint));
+            } else if (lowerSrc.startsWith("blob:") || isAllowedNetworkUrl(src)) {
+                actions.add(saveLabel);
+                handlers.add(() -> downloadUrlWithGeckoCookies(src, element.baseUri, mediaHint));
                 actions.add("Copy media URL");
                 handlers.add(() -> copyTextToClipboard("Media URL", src, "URL copied"));
             } else {
@@ -3985,11 +4516,32 @@ public class MainActivity extends AppCompatActivity {
                 handlers.add(() -> copyTextToClipboard("Media URL", src, "URL copied"));
             }
         }
+
+        if (element.linkUri != null && !element.linkUri.trim().isEmpty()) {
+            final String link = element.linkUri.trim();
+            final String lowerLink = link.toLowerCase(Locale.US);
+            final String linkHint = firstNonEmpty(element.linkText, element.title);
+            if (lowerLink.startsWith("data:")) {
+                actions.add("Download file");
+                handlers.add(() -> saveDataUriToDownloads(link, linkHint));
+            } else if (lowerLink.startsWith("blob:") || isAllowedNetworkUrl(link)) {
+                actions.add("Download file");
+                handlers.add(() -> downloadUrlWithGeckoCookies(link, element.baseUri, linkHint));
+            }
+            actions.add("Copy link");
+            handlers.add(() -> copyTextToClipboard("Link", link, "Link copied"));
+            actions.add("Share link");
+            handlers.add(() -> sharePlainTextLink(link, element.title));
+        }
+
         if (actions.isEmpty()) return;
 
-        String rawTitle = (element.title != null && !element.title.trim().isEmpty())
-            ? element.title.trim()
-            : ((element.linkUri != null && !element.linkUri.trim().isEmpty()) ? element.linkUri.trim() : "Antigravity");
+        // Zero-chrome quick entry to Saved Artifacts directly from any long-press context menu
+        actions.add("Saved Artifacts");
+        handlers.add(this::showSavedArtifactsSheet);
+
+        String rawTitle = firstNonEmpty(element.title, element.altText, element.linkText, element.linkUri);
+        if (rawTitle == null) rawTitle = "Antigravity";
 
         AlertDialog dialog = new AlertDialog.Builder(this, R.style.Theme_AntigravityBrowser_Dialog)
             .setTitle(truncateText(rawTitle, MAX_CONTEXT_TITLE_CHARS))
@@ -4002,38 +4554,78 @@ public class MainActivity extends AppCompatActivity {
         showTrackedPromptDialog(dialog, null, null);
     }
 
+    @Nullable
+    private static String firstNonEmpty(@Nullable String... values) {
+        if (values == null) return null;
+        for (String v : values) {
+            if (v != null && !v.trim().isEmpty()) {
+                return v.trim();
+            }
+        }
+        return null;
+    }
+
+    private void sharePlainTextLink(@NonNull String link, @Nullable String title) {
+        if (!app.isUnlocked()) return;
+        try {
+            Intent sendIntent = new Intent(Intent.ACTION_SEND);
+            sendIntent.setType("text/plain");
+            if (title != null && !title.trim().isEmpty()) {
+                sendIntent.putExtra(Intent.EXTRA_SUBJECT, title.trim());
+            }
+            sendIntent.putExtra(Intent.EXTRA_TEXT, link);
+            app.markInternalActivityLaunched();
+            startActivity(Intent.createChooser(sendIntent, "Share link"));
+        } catch (Exception ex) {
+            app.setPendingInternalActivity(false);
+            app.setInternalFlowActive(false);
+            postToast("Could not share link");
+        }
+    }
+
     @NonNull
     private static String truncateText(@NonNull String text, int maxLen) {
         if (text.length() <= maxLen) return text;
         return text.substring(0, Math.max(1, maxLen - 1)) + "…";
     }
 
-    private void downloadUrlWithGeckoCookies(@NonNull String url) {
-        if (!url.toLowerCase(Locale.US).startsWith("https://")) {
-            postToast("Could not save image");
+    private void downloadUrlWithGeckoCookies(
+        @NonNull String url,
+        @Nullable String referrer,
+        @Nullable String suggestedName
+    ) {
+        String trimmed = url.trim();
+        String lower = trimmed.toLowerCase(Locale.US);
+        final boolean isBlob = lower.startsWith("blob:");
+        if (!isBlob && !isAllowedNetworkUrl(trimmed)) {
+            postToast("Download blocked by domain lock");
             return;
         }
         try {
-            WebRequest req = new WebRequest.Builder(url)
-                .method("GET")
-                .build();
-            app.getWebExecutor().fetch(req).accept(
+            WebRequest.Builder reqBuilder = new WebRequest.Builder(trimmed).method("GET");
+            if (!isBlob && referrer != null && !referrer.trim().isEmpty()) {
+                reqBuilder.referrer(referrer.trim());
+            }
+            app.getWebExecutor().fetch(reqBuilder.build()).accept(
                 response -> {
-                    if (response != null && response.statusCode >= 200 && response.statusCode < 300) {
-                        handleExternalDownload(response);
+                    boolean okStatus = response != null
+                        && ((response.statusCode >= 200 && response.statusCode < 300)
+                            || (isBlob && response.statusCode == 0));
+                    if (okStatus) {
+                        handleExternalDownload(response, suggestedName, false);
                     } else {
                         if (response != null && response.body != null) {
                             final InputStream strayBody = response.body;
                             app.getBackgroundExecutor().execute(() -> closeQuietly(strayBody));
                         }
-                        postToast("Could not save image");
+                        postToast("Could not download file");
                     }
                 },
-                err -> postToast("Could not save image")
+                err -> postToast("Could not download file")
             );
         } catch (Exception ex) {
             Log.d(TAG, "GeckoWebExecutor fetch error: " + ex.getMessage());
-            postToast("Could not save image");
+            postToast("Could not download file");
         }
     }
 
@@ -4137,10 +4729,19 @@ public class MainActivity extends AppCompatActivity {
 
     /**
      * Streams authenticated GeckoView WebResponse.body (for https:, blob:, and data: URIs)
-     * directly on a background thread into MediaStore.Downloads (API 29+) or app external Downloads
-     * (API 26–28) so Google session cookies work and response.body is ALWAYS closed!
+     * directly on a background thread into Downloads/Antigravity/ (MediaStore.Downloads on API 29+
+     * or app external Downloads/Antigravity on API 26–28) with 120s stall timeout, null-body blob:
+     * fallback, lossless 4KB magic-byte/UTF-8 artifact sniffing, and guaranteed stream closing!
      */
     private void handleExternalDownload(@NonNull WebResponse response) {
+        handleExternalDownload(response, null, true);
+    }
+
+    private void handleExternalDownload(
+        @NonNull WebResponse response,
+        @Nullable String suggestedName,
+        boolean allowBlobFetchFallback
+    ) {
         final String uri = response.uri != null ? response.uri.trim() : "";
         final String lowerUri = uri.toLowerCase(Locale.US);
         final InputStream body = response.body;
@@ -4154,6 +4755,18 @@ public class MainActivity extends AppCompatActivity {
             if (body != null) {
                 app.getBackgroundExecutor().execute(() -> closeQuietly(body));
             }
+            return;
+        }
+
+        // Extend default 30s GeckoInputStream read-stall timeout to 120s for large/generated artifacts
+        try {
+            response.setReadTimeoutMillis(DOWNLOAD_READ_TIMEOUT_MS);
+        } catch (Throwable ignored) {
+        }
+
+        // If GeckoView passed a null body for a blob: URI, fetch it via GeckoWebExecutor (statusCode==0 allowed!)
+        if (body == null && lowerUri.startsWith("blob:") && allowBlobFetchFallback) {
+            downloadUrlWithGeckoCookies(uri, null, suggestedName);
             return;
         }
 
@@ -4183,10 +4796,15 @@ public class MainActivity extends AppCompatActivity {
                     postToast("Could not download file");
                     return;
                 }
-                String fileName = resolveDownloadFileName(uri, contentDisposition, mimeType);
-                String effectiveMime = resolveEffectiveMimeType(mimeType, fileName);
-                postToast("Downloading " + fileName);
-                saveStreamToDownloads(appContext, stream, fileName, effectiveMime);
+                savePeekedStreamToDownloads(
+                    appContext,
+                    stream,
+                    uri,
+                    contentDisposition,
+                    suggestedName,
+                    mimeType,
+                    true
+                );
             } catch (Exception ex) {
                 Log.d(TAG, "Download stream error: " + ex.getMessage());
                 postToast("Download failed");
@@ -4199,25 +4817,72 @@ public class MainActivity extends AppCompatActivity {
         });
     }
 
-    private void saveDataUriToDownloads(@NonNull String dataUri) {
+    private void saveDataUriToDownloads(@NonNull String dataUri, @Nullable String suggestedName) {
         final Context appContext = app.getApplicationContext();
         app.getBackgroundExecutor().execute(() -> {
             OpenedDataUri opened = openDataUriStream(dataUri);
             if (opened == null) {
-                postToast("Could not save image");
+                postToast("Could not save file");
                 return;
             }
-            String rawMime = opened.mimeType != null ? opened.mimeType : "image/png";
-            String fileName = resolveDownloadFileName(dataUri, null, rawMime);
-            String effectiveMime = resolveEffectiveMimeType(rawMime, fileName);
-            postToast("Downloading " + fileName);
+            String rawMime = opened.mimeType != null ? opened.mimeType : "application/octet-stream";
             try (InputStream in = opened.stream) {
-                saveStreamToDownloads(appContext, in, fileName, effectiveMime);
+                savePeekedStreamToDownloads(appContext, in, dataUri, null, suggestedName, rawMime, true);
             } catch (Exception ex) {
                 Log.d(TAG, "Save data URI error: " + ex.getMessage());
-                postToast("Could not save image");
+                postToast("Could not save file");
             }
         });
+    }
+
+    /**
+     * Peeks up to 4 KB losslessly before creating the MediaStore row so generic .bin / Google CDN
+     * URLs get accurate extensions and MIME types via binary magic-byte and UTF-8 artifact sniffing.
+     */
+    private void savePeekedStreamToDownloads(
+        @NonNull Context appContext,
+        @NonNull InputStream rawStream,
+        @NonNull String uri,
+        @Nullable String contentDisposition,
+        @Nullable String suggestedName,
+        @Nullable String headerMime,
+        boolean showDownloadingToast
+    ) throws Exception {
+        byte[] peekBuf = new byte[DOWNLOAD_SNIFF_PEEK_BYTES];
+        int peekLen = 0;
+        while (peekLen < peekBuf.length) {
+            int n = rawStream.read(peekBuf, peekLen, peekBuf.length - peekLen);
+            if (n == -1) break;
+            if (n > 0) {
+                peekLen += n;
+            }
+        }
+        if (peekLen <= 0) {
+            postToast("Download was empty");
+            return;
+        }
+
+        SniffedContent sniffed = sniffDownloadContent(peekBuf, peekLen);
+        String explicitCdName = extractContentDispositionFilename(contentDisposition);
+        String initialName = resolveDownloadFileName(uri, contentDisposition, headerMime);
+        String finalName = refineDownloadFileName(
+            initialName,
+            explicitCdName != null,
+            suggestedName,
+            headerMime,
+            sniffed
+        );
+        String effectiveMime = resolveEffectiveDownloadMime(headerMime, finalName, sniffed);
+
+        if (showDownloadingToast) {
+            postToast("Downloading " + finalName);
+        }
+
+        InputStream replayStream = new SequenceInputStream(
+            new ByteArrayInputStream(peekBuf, 0, peekLen),
+            rawStream
+        );
+        saveStreamToDownloads(appContext, replayStream, finalName, effectiveMime);
     }
 
     private void saveStreamToDownloads(
@@ -4227,14 +4892,18 @@ public class MainActivity extends AppCompatActivity {
         @NonNull String mimeType
     ) throws Exception {
         Uri savedUri;
+        String actualFileName = fileName;
         long totalBytes = 0L;
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ContentResolver resolver = appContext.getContentResolver();
             ContentValues values = new ContentValues();
             values.put(MediaStore.Downloads.DISPLAY_NAME, fileName);
-            values.put(MediaStore.Downloads.MIME_TYPE, mimeType);
-            values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+            values.put(MediaStore.Downloads.MIME_TYPE, resolveMediaStoreInsertMime(fileName, mimeType));
+            values.put(
+                MediaStore.Downloads.RELATIVE_PATH,
+                Environment.DIRECTORY_DOWNLOADS + "/" + ARTIFACT_SUBDIR
+            );
             values.put(MediaStore.Downloads.IS_PENDING, 1);
 
             Uri itemUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
@@ -4274,17 +4943,16 @@ public class MainActivity extends AppCompatActivity {
             ContentValues doneValues = new ContentValues();
             doneValues.put(MediaStore.Downloads.IS_PENDING, 0);
             resolver.update(itemUri, doneValues, null, null);
+
+            // Query back actual DISPLAY_NAME in case MediaStore auto-suffixed (1) on collision
+            String queriedName = queryMediaStoreDisplayName(resolver, itemUri);
+            if (queriedName != null && !queriedName.isEmpty()) {
+                actualFileName = queriedName;
+            }
             savedUri = itemUri;
         } else {
-            // API 26–28: save to app-private external Downloads dir (fallback: cache/ag_downloads, never ag_uploads!)
-            File downloadsDir = appContext.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
-            if (downloadsDir == null) {
-                downloadsDir = new File(appContext.getCacheDir(), "ag_downloads");
-            }
-            if (!downloadsDir.exists()) {
-                //noinspection ResultOfMethodCallIgnored
-                downloadsDir.mkdirs();
-            }
+            // API 26–28: save to Downloads/Antigravity inside app-private external Downloads dir
+            File downloadsDir = getLegacyArtifactsDir(appContext, true);
             File outFile = uniqueTargetFile(downloadsDir, fileName);
             try (FileOutputStream out = new FileOutputStream(outFile)) {
                 byte[] buf = new byte[65536];
@@ -4307,6 +4975,7 @@ public class MainActivity extends AppCompatActivity {
                 postToast("Download was empty");
                 return;
             }
+            actualFileName = outFile.getName();
             savedUri = FileProvider.getUriForFile(
                 appContext,
                 appContext.getPackageName() + ".fileprovider",
@@ -4314,31 +4983,196 @@ public class MainActivity extends AppCompatActivity {
             );
         }
 
-        postToast("Saved " + fileName);
-        postDownloadCompletedNotification(appContext, fileName, mimeType, savedUri);
+        final Uri finalUri = savedUri;
+        final String finalDisplayName = actualFileName;
+        final String finalMime = resolveEffectiveMimeType(mimeType, actualFileName);
+        postDownloadCompletedNotification(app, finalDisplayName, finalMime, finalUri);
+        mainHandler.post(() -> {
+            MainActivity active = app.getActiveActivity();
+            if (active != null && active.canShowPromptNow() && !active.isBlockingOverlayVisible()) {
+                active.showDownloadSavedPill(finalUri, finalDisplayName, finalMime);
+            } else {
+                Toast.makeText(appContext, "Saved " + finalDisplayName, Toast.LENGTH_SHORT).show();
+            }
+        });
+    }
+
+    @NonNull
+    private static String resolveMediaStoreInsertMime(@NonNull String fileName, @NonNull String logicalMime) {
+        String ext = extractLowerExtension(fileName);
+        if (ext != null) {
+            // Android's MimeTypeMap maps ".ts" -> "video/mp2ts"; store TypeScript as octet-stream so MediaProvider
+            // keeps the exact ".ts" extension without mangling it or tagging it as MPEG-TS video!
+            if ("ts".equals(ext) && !logicalMime.toLowerCase(Locale.US).startsWith("video/")) {
+                return "application/octet-stream";
+            }
+            String platformMime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
+            if (platformMime != null && !platformMime.isEmpty()) {
+                return platformMime;
+            }
+            // Prevent Android MediaProvider from mangling unknown extensions (e.g. .md/.ts/.kt/.yaml) into .txt
+            return "application/octet-stream";
+        }
+        return logicalMime;
+    }
+
+    @Nullable
+    private static String queryMediaStoreDisplayName(@NonNull ContentResolver resolver, @NonNull Uri itemUri) {
+        try (Cursor c = resolver.query(
+            itemUri,
+            new String[] { MediaStore.Downloads.DISPLAY_NAME },
+            null,
+            null,
+            null
+        )) {
+            if (c != null && c.moveToFirst()) {
+                int idx = c.getColumnIndex(MediaStore.Downloads.DISPLAY_NAME);
+                if (idx >= 0) {
+                    return c.getString(idx);
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    @NonNull
+    private static File getLegacyArtifactsDir(@NonNull Context appContext, boolean ensureCreated) {
+        File extDownloads = appContext.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+        File dir = extDownloads != null
+            ? new File(extDownloads, ARTIFACT_SUBDIR)
+            : new File(appContext.getCacheDir(), "ag_downloads");
+        if (ensureCreated && !dir.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            dir.mkdirs();
+        }
+        return dir;
+    }
+
+    @NonNull
+    private static Intent buildShareArtifactChooserIntent(
+        @NonNull Context ctx,
+        @NonNull Uri uri,
+        @NonNull String fileName,
+        @NonNull String mimeType
+    ) {
+        Intent sendIntent = new Intent(Intent.ACTION_SEND);
+        sendIntent.setType(mimeType);
+        sendIntent.putExtra(Intent.EXTRA_STREAM, uri);
+        sendIntent.putExtra(Intent.EXTRA_SUBJECT, fileName);
+        sendIntent.setClipData(ClipData.newRawUri(fileName, uri));
+        sendIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+
+        Intent chooser = Intent.createChooser(sendIntent, "Share " + fileName);
+        chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        return chooser;
+    }
+
+    @NonNull
+    private static Intent buildOpenArtifactIntent(
+        @NonNull Context ctx,
+        @NonNull Uri uri,
+        @NonNull String fileName,
+        @NonNull String mimeType
+    ) {
+        String effectiveMime = resolveEffectiveMimeType(mimeType, fileName);
+        PackageManager pm = ctx.getPackageManager();
+
+        Intent viewIntent = new Intent(Intent.ACTION_VIEW);
+        viewIntent.setDataAndType(uri, effectiveMime);
+        viewIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+        if (viewIntent.resolveActivity(pm) != null) {
+            return viewIntent;
+        }
+
+        if (isTextLikeArtifact(fileName, effectiveMime) && !"text/plain".equalsIgnoreCase(effectiveMime)) {
+            Intent textIntent = new Intent(Intent.ACTION_VIEW);
+            textIntent.setDataAndType(uri, "text/plain");
+            textIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            if (textIntent.resolveActivity(pm) != null) {
+                return textIntent;
+            }
+        }
+
+        return buildShareArtifactChooserIntent(ctx, uri, fileName, effectiveMime);
+    }
+
+    private static boolean isTextLikeArtifact(@NonNull String fileName, @NonNull String mimeType) {
+        String lowerMime = mimeType.toLowerCase(Locale.US);
+        if (lowerMime.startsWith("text/")
+            || lowerMime.equals("application/json")
+            || lowerMime.equals("application/xml")
+            || lowerMime.equals("application/javascript")
+            || lowerMime.equals("application/x-javascript")
+            || lowerMime.equals("application/sql")
+            || lowerMime.equals("image/svg+xml")) {
+            return true;
+        }
+        String ext = extractLowerExtension(fileName);
+        if (ext == null) return false;
+        switch (ext) {
+            case "md":
+            case "markdown":
+            case "txt":
+            case "log":
+            case "json":
+            case "yaml":
+            case "yml":
+            case "csv":
+            case "xml":
+            case "svg":
+            case "html":
+            case "htm":
+            case "css":
+            case "js":
+            case "jsx":
+            case "ts":
+            case "tsx":
+            case "py":
+            case "java":
+            case "kt":
+            case "c":
+            case "cpp":
+            case "h":
+            case "sh":
+            case "sql":
+            case "toml":
+            case "ini":
+            case "env":
+            case "gradle":
+                return true;
+            default:
+                return false;
+        }
     }
 
     private static void postDownloadCompletedNotification(
-        @NonNull Context appContext,
+        @NonNull AntigravityApp appInstance,
         @NonNull String fileName,
         @NonNull String mimeType,
         @NonNull Uri contentUri
     ) {
+        Context appContext = appInstance.getApplicationContext();
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
             && ContextCompat.checkSelfPermission(appContext, Manifest.permission.POST_NOTIFICATIONS)
                 != PackageManager.PERMISSION_GRANTED) {
             return;
         }
         try {
-            Intent viewIntent = new Intent(Intent.ACTION_VIEW);
-            viewIntent.setDataAndType(contentUri, mimeType);
-            viewIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
-
-            int notifId = ("dl_" + fileName + "_" + System.currentTimeMillis()).hashCode();
+            int notifId = appInstance.nextDownloadNotificationId();
+            Intent openIntent = buildOpenArtifactIntent(appContext, contentUri, fileName, mimeType);
             PendingIntent openPending = PendingIntent.getActivity(
                 appContext,
                 notifId,
-                viewIntent,
+                openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+            );
+
+            Intent shareIntent = buildShareArtifactChooserIntent(appContext, contentUri, fileName, mimeType);
+            PendingIntent sharePending = PendingIntent.getActivity(
+                appContext,
+                notifId ^ 0x3C3C3C3C,
+                shareIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
             );
 
@@ -4358,17 +5192,723 @@ public class MainActivity extends AppCompatActivity {
             )
                 .setSmallIcon(R.drawable.ic_stat_antigravity)
                 .setColor(Color.parseColor("#5B9BFF"))
-                .setContentTitle("Download complete")
+                .setContentTitle("Saved to Downloads/Antigravity")
                 .setContentText(fileName)
                 .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
                 .setPublicVersion(publicVersion)
                 .setAutoCancel(true)
-                .setContentIntent(openPending);
+                .setContentIntent(openPending)
+                .addAction(0, "Share", sharePending);
 
             NotificationManagerCompat.from(appContext).notify(notifId, builder.build());
         } catch (SecurityException ignored) {
         } catch (Exception ignored) {
         }
+    }
+
+    private void openSavedArtifact(
+        @NonNull Uri uri,
+        @NonNull String fileName,
+        @NonNull String mimeType
+    ) {
+        if (!app.isUnlocked()) return;
+        try {
+            Intent openIntent = buildOpenArtifactIntent(this, uri, fileName, mimeType);
+            app.markInternalActivityLaunched();
+            startActivity(openIntent);
+        } catch (Exception ex) {
+            app.setPendingInternalActivity(false);
+            app.setInternalFlowActive(false);
+            postToast("No app found to open " + fileName);
+        }
+    }
+
+    private void shareSavedArtifact(
+        @NonNull Uri uri,
+        @NonNull String fileName,
+        @NonNull String mimeType
+    ) {
+        if (!app.isUnlocked()) return;
+        try {
+            Intent chooser = buildShareArtifactChooserIntent(this, uri, fileName, mimeType);
+            app.markInternalActivityLaunched();
+            startActivity(chooser);
+        } catch (Exception ex) {
+            app.setPendingInternalActivity(false);
+            app.setInternalFlowActive(false);
+            postToast("Could not share " + fileName);
+        }
+    }
+
+    private void triggerSaveClipboardArtifact() {
+        if (!canShowPromptNow()) return;
+        try {
+            ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm == null || !cm.hasPrimaryClip()) {
+                postToast("Clipboard is empty");
+                return;
+            }
+            ClipData clip = cm.getPrimaryClip();
+            if (clip == null || clip.getItemCount() <= 0) {
+                postToast("Clipboard is empty");
+                return;
+            }
+            CharSequence coerced = clip.getItemAt(0).coerceToText(this);
+            String text = coerced != null ? coerced.toString() : "";
+            if (text.trim().isEmpty()) {
+                postToast("Clipboard is empty");
+                return;
+            }
+            showSaveArtifactDialog(text);
+        } catch (Exception ex) {
+            Log.d(TAG, "Clipboard read error: " + ex.getMessage());
+            postToast("Could not read clipboard");
+        }
+    }
+
+    private void showSaveArtifactDialog(@NonNull String text) {
+        if (!canShowPromptNow()) return;
+        final String trimmedCheck = text.trim();
+        if (trimmedCheck.isEmpty()) {
+            postToast("Nothing to save");
+            return;
+        }
+
+        final byte[] utf8Bytes = text.getBytes(StandardCharsets.UTF_8);
+        final SniffedContent inferred = inferTextArtifactContent(text);
+        final String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
+        final String defaultFileName = "artifact_" + stamp + "." + inferred.ext;
+
+        LinearLayout container = new LinearLayout(this);
+        container.setOrientation(LinearLayout.VERTICAL);
+        int padH = dpToPx(20);
+        int padV = dpToPx(10);
+        container.setPadding(padH, padV, padH, dpToPx(4));
+
+        TextView metaView = new TextView(this);
+        metaView.setText(
+            "Downloads/Antigravity/ · " + Formatter.formatShortFileSize(this, utf8Bytes.length)
+        );
+        metaView.setTextColor(Color.parseColor("#9B9BA6"));
+        metaView.setTextSize(12f);
+        container.addView(metaView);
+
+        String previewRaw = trimmedCheck.replace('\r', ' ').replaceAll("\\s+", " ");
+        TextView previewView = new TextView(this);
+        previewView.setText(truncateText(previewRaw, 180));
+        previewView.setTextColor(Color.parseColor("#C5C5D2"));
+        previewView.setTextSize(12f);
+        previewView.setTypeface(Typeface.MONOSPACE);
+        previewView.setMaxLines(3);
+        previewView.setEllipsize(TextUtils.TruncateAt.END);
+        previewView.setBackgroundResource(R.drawable.bg_badge_chip);
+        previewView.setPadding(dpToPx(10), dpToPx(8), dpToPx(10), dpToPx(8));
+        LinearLayout.LayoutParams previewLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        previewLp.topMargin = dpToPx(8);
+        previewLp.bottomMargin = dpToPx(10);
+        container.addView(previewView, previewLp);
+
+        final EditText fileNameInput = new EditText(this);
+        fileNameInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        fileNameInput.setSingleLine(true);
+        fileNameInput.setTextColor(Color.parseColor("#F3F3F5"));
+        fileNameInput.setHintTextColor(Color.parseColor("#9B9BA6"));
+        fileNameInput.setHint("artifact.md");
+        fileNameInput.setText(defaultFileName);
+        int dotIdx = defaultFileName.lastIndexOf('.');
+        if (dotIdx > 0) {
+            fileNameInput.setSelection(0, dotIdx);
+        } else {
+            fileNameInput.setSelection(defaultFileName.length());
+        }
+        container.addView(fileNameInput);
+
+        AlertDialog dialog = new AlertDialog.Builder(this, R.style.Theme_AntigravityBrowser_Dialog)
+            .setTitle("Save Artifact")
+            .setView(container)
+            .setPositiveButton("Save", (d, w) -> {
+                String entered = sanitizeArtifactFileName(fileNameInput.getText().toString(), inferred.ext);
+                String mime = resolveEffectiveMimeType(null, entered);
+                if ("application/octet-stream".equals(mime)) {
+                    mime = inferred.mimeType;
+                }
+                final String finalMime = mime;
+                final Context appContext = app.getApplicationContext();
+                app.getBackgroundExecutor().execute(() -> {
+                    try (InputStream in = new ByteArrayInputStream(utf8Bytes)) {
+                        saveStreamToDownloads(appContext, in, entered, finalMime);
+                    } catch (Exception ex) {
+                        Log.d(TAG, "Save text artifact failed: " + ex.getMessage());
+                        postToast("Could not save artifact");
+                    }
+                });
+            })
+            .setNegativeButton("Cancel", null)
+            .create();
+        showTrackedPromptDialog(dialog, null, null);
+    }
+
+    private void showSavedArtifactsSheet() {
+        if (!canShowPromptNow()) return;
+
+        Dialog dialog = new Dialog(this, R.style.Theme_AntigravityBrowser_BottomSheet);
+        View sheetView = LayoutInflater.from(this).inflate(R.layout.dialog_artifacts_sheet, null, false);
+        dialog.setContentView(sheetView);
+        dialog.setCancelable(true);
+        dialog.setCanceledOnTouchOutside(true);
+
+        View scrim = sheetView.findViewById(R.id.artifacts_sheet_scrim);
+        View sheetRoot = sheetView.findViewById(R.id.artifacts_sheet_root);
+        configureBottomSheetDialog(dialog, scrim, sheetRoot);
+
+        // Adapt list height cleanly for portrait, landscape & split-screen
+        View listContainer = sheetView.findViewById(R.id.artifacts_list_container);
+        if (listContainer != null) {
+            int screenH = getResources().getDisplayMetrics().heightPixels;
+            int targetH = Math.max(dpToPx(150), Math.min(dpToPx(340), Math.round(screenH * 0.48f)));
+            ViewGroup.LayoutParams lp = listContainer.getLayoutParams();
+            lp.height = targetH;
+            listContainer.setLayoutParams(lp);
+        }
+
+        TextView subtitleView = sheetView.findViewById(R.id.artifacts_sheet_subtitle);
+        View btnClipboard = sheetView.findViewById(R.id.artifacts_btn_clipboard);
+        View loadingView = sheetView.findViewById(R.id.artifacts_loading);
+        ListView listView = sheetView.findViewById(R.id.artifacts_list);
+        View emptyView = sheetView.findViewById(R.id.artifacts_empty);
+        TextView btnAwake = sheetView.findViewById(R.id.artifacts_btn_awake);
+        View btnReload = sheetView.findViewById(R.id.artifacts_btn_reload);
+        View btnLock = sheetView.findViewById(R.id.artifacts_btn_lock);
+
+        final List<SavedArtifactItem> items = new ArrayList<>();
+        final Runnable[] reloadListRef = new Runnable[1];
+
+        ArrayAdapter<SavedArtifactItem> adapter = new ArrayAdapter<SavedArtifactItem>(
+            this,
+            R.layout.item_saved_artifact,
+            items
+        ) {
+            @NonNull
+            @Override
+            public View getView(int position, @Nullable View convertView, @NonNull ViewGroup parent) {
+                View row = convertView != null
+                    ? convertView
+                    : LayoutInflater.from(getContext()).inflate(R.layout.item_saved_artifact, parent, false);
+                SavedArtifactItem item = getItem(position);
+                if (item == null) return row;
+
+                TextView badge = row.findViewById(R.id.artifact_badge);
+                TextView nameView = row.findViewById(R.id.artifact_name);
+                TextView metaView = row.findViewById(R.id.artifact_meta);
+                View shareBtn = row.findViewById(R.id.artifact_btn_share);
+                View deleteBtn = row.findViewById(R.id.artifact_btn_delete);
+
+                String ext = extractLowerExtension(item.name);
+                String badgeText = (ext != null && ext.length() <= 4)
+                    ? ext.toUpperCase(Locale.US)
+                    : (ext != null ? ext.substring(0, 4).toUpperCase(Locale.US) : "FILE");
+                if (badge != null) {
+                    badge.setText(badgeText);
+                    badge.setTextColor(colorForArtifactBadge(ext));
+                }
+                if (nameView != null) {
+                    nameView.setText(item.name);
+                }
+                if (metaView != null) {
+                    String sizeStr = Formatter.formatShortFileSize(getContext(), Math.max(0L, item.sizeBytes));
+                    CharSequence relTime = item.modifiedMs > 0L
+                        ? DateUtils.getRelativeTimeSpanString(
+                            item.modifiedMs,
+                            System.currentTimeMillis(),
+                            DateUtils.MINUTE_IN_MILLIS,
+                            DateUtils.FORMAT_ABBREV_RELATIVE
+                        )
+                        : "";
+                    metaView.setText(relTime.length() > 0 ? (sizeStr + " · " + relTime) : sizeStr);
+                }
+                if (shareBtn != null) {
+                    shareBtn.setOnClickListener(v -> {
+                        dialog.dismiss();
+                        shareSavedArtifact(item.uri, item.name, item.mimeType);
+                    });
+                }
+                if (deleteBtn != null) {
+                    deleteBtn.setOnClickListener(v -> confirmDeleteSavedArtifact(item, () -> {
+                        if (dialog.isShowing() && reloadListRef[0] != null) {
+                            reloadListRef[0].run();
+                        }
+                    }));
+                }
+                return row;
+            }
+        };
+
+        if (listView != null) {
+            listView.setAdapter(adapter);
+            listView.setOnItemClickListener((parent, view, position, id) -> {
+                if (position < 0 || position >= items.size()) return;
+                SavedArtifactItem item = items.get(position);
+                dialog.dismiss();
+                openSavedArtifact(item.uri, item.name, item.mimeType);
+            });
+        }
+
+        reloadListRef[0] = () -> {
+            if (loadingView != null) loadingView.setVisibility(View.VISIBLE);
+            if (listView != null) listView.setVisibility(View.GONE);
+            if (emptyView != null) emptyView.setVisibility(View.GONE);
+            final Context appContext = app.getApplicationContext();
+            app.getBackgroundExecutor().execute(() -> {
+                List<SavedArtifactItem> loaded = loadSavedArtifactsOffUiThread(appContext);
+                mainHandler.post(() -> {
+                    if (isFinishing() || isDestroyed() || !dialog.isShowing()) return;
+                    if (loadingView != null) loadingView.setVisibility(View.GONE);
+                    items.clear();
+                    items.addAll(loaded);
+                    adapter.notifyDataSetChanged();
+                    if (subtitleView != null) {
+                        subtitleView.setText(
+                            loaded.isEmpty()
+                                ? "Downloads/Antigravity/"
+                                : ("Downloads/Antigravity/ · " + loaded.size()
+                                    + (loaded.size() == 1 ? " file" : " files"))
+                        );
+                    }
+                    if (loaded.isEmpty()) {
+                        if (emptyView != null) emptyView.setVisibility(View.VISIBLE);
+                        if (listView != null) listView.setVisibility(View.GONE);
+                    } else {
+                        if (emptyView != null) emptyView.setVisibility(View.GONE);
+                        if (listView != null) listView.setVisibility(View.VISIBLE);
+                    }
+                });
+            });
+        };
+
+        if (btnClipboard != null) {
+            btnClipboard.setOnClickListener(v -> {
+                dialog.dismiss();
+                triggerSaveClipboardArtifact();
+            });
+        }
+
+        if (btnAwake != null) {
+            updateKeepAwakeChip(btnAwake, isKeepScreenAwakeEnabled());
+            btnAwake.setOnClickListener(v -> {
+                boolean next = !isKeepScreenAwakeEnabled();
+                applyKeepScreenAwake(next, true);
+                updateKeepAwakeChip(btnAwake, next);
+                postToast(next ? "Keep Screen Awake: On" : "Keep Screen Awake: Off");
+            });
+        }
+
+        if (btnReload != null) {
+            btnReload.setOnClickListener(v -> {
+                dialog.dismiss();
+                performReloadCurrentPage();
+            });
+        }
+
+        if (btnLock != null) {
+            if (SecurityGuard.canAuthenticate(this)) {
+                btnLock.setVisibility(View.VISIBLE);
+                btnLock.setOnClickListener(v -> {
+                    dialog.dismiss();
+                    lockAppNow(true);
+                });
+            } else {
+                btnLock.setVisibility(View.GONE);
+            }
+        }
+
+        showTrackedPromptDialog(dialog, null, null);
+        finalizeBottomSheetWindow(dialog, sheetRoot);
+        reloadListRef[0].run();
+    }
+
+    private static void updateKeepAwakeChip(@NonNull TextView chip, boolean enabled) {
+        chip.setText(enabled ? "Awake: On" : "Awake: Off");
+        chip.setTextColor(enabled ? Color.parseColor("#5B9BFF") : Color.parseColor("#9B9BA6"));
+    }
+
+    private void confirmDeleteSavedArtifact(
+        @NonNull SavedArtifactItem item,
+        @NonNull Runnable onDeleted
+    ) {
+        if (!canShowPromptNow()) return;
+        AlertDialog confirm = new AlertDialog.Builder(this, R.style.Theme_AntigravityBrowser_Dialog)
+            .setTitle("Delete artifact?")
+            .setMessage("Remove \"" + item.name + "\" from Downloads/Antigravity/?")
+            .setPositiveButton("Delete", (d, w) -> {
+                final Context appContext = app.getApplicationContext();
+                app.getBackgroundExecutor().execute(() -> {
+                    boolean deleted = deleteSavedArtifactOffUiThread(appContext, item);
+                    mainHandler.post(() -> {
+                        if (deleted) {
+                            postToast("Deleted " + item.name);
+                            onDeleted.run();
+                        } else {
+                            postToast("Could not delete " + item.name);
+                        }
+                    });
+                });
+            })
+            .setNegativeButton("Cancel", null)
+            .create();
+        showTrackedPromptDialog(confirm, null, null);
+    }
+
+    @NonNull
+    private static List<SavedArtifactItem> loadSavedArtifactsOffUiThread(@NonNull Context appContext) {
+        List<SavedArtifactItem> results = new ArrayList<>();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ContentResolver resolver = appContext.getContentResolver();
+            String relWithSlash = Environment.DIRECTORY_DOWNLOADS + "/" + ARTIFACT_SUBDIR + "/";
+            String relNoSlash = Environment.DIRECTORY_DOWNLOADS + "/" + ARTIFACT_SUBDIR;
+            String[] projection = {
+                MediaStore.Downloads._ID,
+                MediaStore.Downloads.DISPLAY_NAME,
+                MediaStore.Downloads.MIME_TYPE,
+                MediaStore.Downloads.SIZE,
+                MediaStore.Downloads.DATE_MODIFIED
+            };
+            String selection = "(" + MediaStore.Downloads.RELATIVE_PATH + " = ? OR "
+                + MediaStore.Downloads.RELATIVE_PATH + " = ?) AND "
+                + MediaStore.Downloads.IS_PENDING + " = 0";
+            String[] args = { relWithSlash, relNoSlash };
+            try (Cursor c = resolver.query(
+                MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                projection,
+                selection,
+                args,
+                MediaStore.Downloads.DATE_MODIFIED + " DESC"
+            )) {
+                if (c != null) {
+                    int idCol = c.getColumnIndex(MediaStore.Downloads._ID);
+                    int nameCol = c.getColumnIndex(MediaStore.Downloads.DISPLAY_NAME);
+                    int mimeCol = c.getColumnIndex(MediaStore.Downloads.MIME_TYPE);
+                    int sizeCol = c.getColumnIndex(MediaStore.Downloads.SIZE);
+                    int modCol = c.getColumnIndex(MediaStore.Downloads.DATE_MODIFIED);
+                    while (c.moveToNext()) {
+                        if (idCol < 0 || nameCol < 0) continue;
+                        long id = c.getLong(idCol);
+                        String name = c.getString(nameCol);
+                        if (name == null || name.trim().isEmpty()) continue;
+                        String rawMime = mimeCol >= 0 ? c.getString(mimeCol) : null;
+                        long size = sizeCol >= 0 ? c.getLong(sizeCol) : 0L;
+                        long modSec = modCol >= 0 ? c.getLong(modCol) : 0L;
+                        Uri uri = ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, id);
+                        String effectiveMime = resolveEffectiveMimeType(rawMime, name);
+                        results.add(new SavedArtifactItem(uri, name, effectiveMime, size, modSec * 1000L, null));
+                    }
+                }
+            } catch (Exception ex) {
+                Log.d(TAG, "MediaStore artifact query error: " + ex.getMessage());
+            }
+        } else {
+            File dir = getLegacyArtifactsDir(appContext, false);
+            File[] files = dir.exists() && dir.isDirectory() ? dir.listFiles() : null;
+            if (files != null) {
+                Arrays.sort(files, (a, b) -> Long.compare(b.lastModified(), a.lastModified()));
+                for (File f : files) {
+                    if (!f.isFile()) continue;
+                    try {
+                        Uri uri = FileProvider.getUriForFile(
+                            appContext,
+                            appContext.getPackageName() + ".fileprovider",
+                            f
+                        );
+                        String mime = resolveEffectiveMimeType(null, f.getName());
+                        results.add(new SavedArtifactItem(uri, f.getName(), mime, f.length(), f.lastModified(), f));
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        }
+        return results;
+    }
+
+    private static boolean deleteSavedArtifactOffUiThread(
+        @NonNull Context appContext,
+        @NonNull SavedArtifactItem item
+    ) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                return appContext.getContentResolver().delete(item.uri, null, null) > 0;
+            }
+            if (item.backingFile != null) {
+                return item.backingFile.delete();
+            }
+            return appContext.getContentResolver().delete(item.uri, null, null) > 0;
+        } catch (SecurityException ex) {
+            Log.d(TAG, "Delete artifact SecurityException: " + ex.getMessage());
+            return false;
+        } catch (Exception ex) {
+            Log.d(TAG, "Delete artifact error: " + ex.getMessage());
+            return false;
+        }
+    }
+
+    private static int colorForArtifactBadge(@Nullable String ext) {
+        if (ext == null) return Color.parseColor("#9B9BA6");
+        switch (ext) {
+            case "md":
+            case "markdown":
+            case "txt":
+            case "log":
+                return Color.parseColor("#5B9BFF");
+            case "json":
+            case "yaml":
+            case "yml":
+            case "csv":
+            case "xml":
+                return Color.parseColor("#34D399");
+            case "png":
+            case "jpg":
+            case "jpeg":
+            case "webp":
+            case "gif":
+            case "svg":
+                return Color.parseColor("#A78BFA");
+            case "pdf":
+                return Color.parseColor("#F87171");
+            case "py":
+            case "js":
+            case "ts":
+            case "tsx":
+            case "jsx":
+            case "java":
+            case "kt":
+            case "html":
+            case "css":
+            case "sh":
+            case "sql":
+                return Color.parseColor("#FBBF24");
+            default:
+                return Color.parseColor("#9B9BA6");
+        }
+    }
+
+    @Nullable
+    private static String extractLowerExtension(@NonNull String fileName) {
+        int dot = fileName.lastIndexOf('.');
+        if (dot <= 0 || dot + 1 >= fileName.length()) return null;
+        String ext = fileName.substring(dot + 1).toLowerCase(Locale.US);
+        return ext.matches("^[a-z0-9]{1,10}$") ? ext : null;
+    }
+
+    @NonNull
+    private static String sanitizeArtifactFileName(@Nullable String raw, @NonNull String fallbackExt) {
+        String name = raw != null ? raw.trim() : "";
+        int slash = Math.max(name.lastIndexOf('/'), name.lastIndexOf('\\'));
+        if (slash >= 0 && slash + 1 < name.length()) {
+            name = name.substring(slash + 1);
+        }
+        name = name.replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]", "_").trim();
+        if (name.isEmpty() || name.equals(".") || name.equals("..")) {
+            name = "artifact_" + System.currentTimeMillis() + "." + fallbackExt;
+        } else if (extractLowerExtension(name) == null) {
+            name = name + "." + fallbackExt;
+        }
+        return capFileNameLength(name, MAX_FILENAME_CHARS);
+    }
+
+    @NonNull
+    private static String capFileNameLength(@NonNull String name, int maxLen) {
+        if (name.length() <= maxLen) return name;
+        int dot = name.lastIndexOf('.');
+        String ext = (dot > 0 && name.length() - dot <= 12) ? name.substring(dot) : "";
+        return name.substring(0, Math.max(1, maxLen - ext.length())) + ext;
+    }
+
+    @Nullable
+    private static SniffedContent sniffDownloadContent(@NonNull byte[] buf, int len) {
+        // 1. Binary magic bytes
+        String binaryExt = sniffExtensionFromHeader(buf, len);
+        if (binaryExt != null) {
+            String mime = resolveEffectiveMimeType(null, "f." + binaryExt);
+            return new SniffedContent(binaryExt, mime, false);
+        }
+        if (len >= 4
+            && buf[0] == 'P' && buf[1] == 'K'
+            && ((buf[2] == 0x03 && buf[3] == 0x04) || (buf[2] == 0x05 && buf[3] == 0x06))) {
+            return new SniffedContent("zip", "application/zip", false);
+        }
+        if (len >= 2 && (buf[0] & 0xFF) == 0x1F && (buf[1] & 0xFF) == 0x8B) {
+            return new SniffedContent("gz", "application/gzip", false);
+        }
+
+        // 2. UTF-8 text / artifact detection (reject binary streams with NUL bytes or excessive control bytes)
+        int controlCount = 0;
+        for (int i = 0; i < len; i++) {
+            int b = buf[i] & 0xFF;
+            if (b == 0) return null;
+            if (b < 0x09 || (b > 0x0D && b < 0x20 && b != 0x1B)) {
+                controlCount++;
+            }
+        }
+        if (controlCount * 20 > len) {
+            return null;
+        }
+        String sample = new String(buf, 0, len, StandardCharsets.UTF_8);
+        return inferTextArtifactContent(sample);
+    }
+
+    @NonNull
+    private static SniffedContent inferTextArtifactContent(@NonNull String rawText) {
+        String s = rawText.trim();
+        if (s.startsWith("\uFEFF")) {
+            s = s.substring(1).trim();
+        }
+        String lower = s.toLowerCase(Locale.US);
+
+        if ((s.startsWith("{") && (s.contains("\":") || s.endsWith("}")))
+            || (s.startsWith("[") && (s.contains("{") || s.contains("\"") || s.endsWith("]")))) {
+            return new SniffedContent("json", "application/json", true);
+        }
+        if (lower.startsWith("<!doctype html") || lower.startsWith("<html")
+            || (lower.contains("<head") && lower.contains("<body"))) {
+            return new SniffedContent("html", "text/html", true);
+        }
+        if (lower.startsWith("<svg") || (lower.startsWith("<?xml") && lower.contains("<svg"))) {
+            return new SniffedContent("svg", "image/svg+xml", true);
+        }
+        if (lower.startsWith("<?xml")) {
+            return new SniffedContent("xml", "application/xml", true);
+        }
+        if (s.startsWith("# ") || s.startsWith("## ") || s.contains("\n# ") || s.contains("\n## ")
+            || s.contains("```") || (s.contains("](") && (s.contains("- ") || s.contains("**")))) {
+            return new SniffedContent("md", "text/markdown", true);
+        }
+        if (s.contains("def ") && (s.contains(":\n") || s.contains("import "))
+            || s.startsWith("from ") && s.contains(" import ")) {
+            return new SniffedContent("py", "text/plain", true);
+        }
+        if (s.contains("interface ") && (s.contains(": string") || s.contains(": number") || s.contains("export "))) {
+            return new SniffedContent("ts", "text/plain", true);
+        }
+        if (s.contains("function ") || s.contains("const ") && s.contains("=>")
+            || s.contains("export default ") || s.contains("module.exports")) {
+            return new SniffedContent("js", "text/javascript", true);
+        }
+        if (s.contains("public class ") || s.contains("private static ") || s.contains("package com.")) {
+            return new SniffedContent("java", "text/plain", true);
+        }
+        String[] lines = s.split("\\r?\\n");
+        if (lines.length >= 2) {
+            int c0 = countChar(lines[0], ',');
+            int c1 = countChar(lines[1], ',');
+            if (c0 >= 2 && c0 == c1) {
+                return new SniffedContent("csv", "text/csv", true);
+            }
+        }
+        return new SniffedContent("txt", "text/plain", true);
+    }
+
+    private static int countChar(@NonNull String s, char ch) {
+        int count = 0;
+        for (int i = 0; i < s.length(); i++) {
+            if (s.charAt(i) == ch) count++;
+        }
+        return count;
+    }
+
+    @NonNull
+    private static String refineDownloadFileName(
+        @NonNull String initialName,
+        boolean hasExplicitContentDisposition,
+        @Nullable String suggestedName,
+        @Nullable String headerMime,
+        @Nullable SniffedContent sniffed
+    ) {
+        String name = initialName;
+        String currentExt = extractLowerExtension(name);
+        boolean hasUsefulExt = currentExt != null
+            && !currentExt.equals("bin")
+            && mapExtensionToMime(MimeTypeMap.getSingleton(), currentExt) != null;
+
+        String bestExt = extensionFromMime(headerMime);
+        if (bestExt == null && sniffed != null) {
+            bestExt = sniffed.ext;
+        }
+
+        boolean looksGenericOrCdnHash = !hasExplicitContentDisposition && (
+            name.equalsIgnoreCase("downloadfile.bin")
+                || name.startsWith("antigravity_")
+                || name.contains("=s")
+                || name.contains("=w")
+                || (!hasUsefulExt && name.length() > 32 && !name.contains(" "))
+        );
+
+        if (looksGenericOrCdnHash) {
+            String slug = buildSlugFromHint(suggestedName);
+            String ext = bestExt != null ? bestExt : (hasUsefulExt ? currentExt : "bin");
+            if (slug != null) {
+                name = slug + "." + ext;
+            } else {
+                String prefix = (sniffed != null && sniffed.isText) ? "artifact_" : "antigravity_";
+                name = prefix + System.currentTimeMillis() + "." + ext;
+            }
+        } else if (!hasUsefulExt && bestExt != null) {
+            if ("bin".equals(currentExt)) {
+                int dot = name.lastIndexOf('.');
+                if (dot > 0) name = name.substring(0, dot);
+            }
+            name = name + "." + bestExt;
+        } else if (hasUsefulExt) {
+            int dot = name.lastIndexOf('.');
+            name = name.substring(0, dot + 1) + currentExt;
+        }
+
+        return capFileNameLength(name, MAX_FILENAME_CHARS);
+    }
+
+    @Nullable
+    private static String buildSlugFromHint(@Nullable String hint) {
+        if (hint == null) return null;
+        String clean = hint.trim();
+        if (clean.isEmpty() || clean.startsWith("http://") || clean.startsWith("https://")
+            || clean.startsWith("blob:") || clean.startsWith("data:")) {
+            return null;
+        }
+        // Strip trailing known extension if hint already looks like a filename
+        int dot = clean.lastIndexOf('.');
+        if (dot > 0 && dot + 1 < clean.length()) {
+            String ext = clean.substring(dot + 1).toLowerCase(Locale.US);
+            if (mapExtensionToMime(MimeTypeMap.getSingleton(), ext) != null) {
+                clean = clean.substring(0, dot);
+            }
+        }
+        clean = clean.replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]", " ")
+            .replaceAll("\\s+", "_")
+            .replaceAll("_+", "_")
+            .replaceAll("^_+|_+$", "");
+        if (clean.length() < 2) return null;
+        if (clean.length() > 60) clean = clean.substring(0, 60);
+        return clean;
+    }
+
+    @NonNull
+    private static String resolveEffectiveDownloadMime(
+        @Nullable String headerMime,
+        @NonNull String finalName,
+        @Nullable SniffedContent sniffed
+    ) {
+        String trimmed = headerMime != null ? headerMime.trim().toLowerCase(Locale.US) : "";
+        if (!trimmed.isEmpty() && !trimmed.equals("application/octet-stream")) {
+            return trimmed;
+        }
+        String fromName = resolveEffectiveMimeType(null, finalName);
+        if (!fromName.equals("application/octet-stream")) {
+            return fromName;
+        }
+        if (sniffed != null) {
+            return sniffed.mimeType;
+        }
+        return "application/octet-stream";
     }
 
     private static final class OpenedDataUri {
@@ -4412,7 +5952,9 @@ public class MainActivity extends AppCompatActivity {
 
         try {
             if (isBase64) {
-                InputStream raw = new ByteArrayInputStream(payload.getBytes(StandardCharsets.US_ASCII));
+                // Fix #138 #1: Decode percent-encoded base64 payloads (%2B, %2F, %3D, %0A) preserving literal '+'
+                String b64Payload = payload.indexOf('%') >= 0 ? Uri.decode(payload) : payload;
+                InputStream raw = new ByteArrayInputStream(b64Payload.getBytes(StandardCharsets.US_ASCII));
                 return new OpenedDataUri(mime, new Base64InputStream(raw, Base64.DEFAULT));
             }
             // Uri.decode() preserves '+' per RFC 2397 (unlike URLDecoder.decode which turns '+' into space!)
@@ -4449,7 +5991,7 @@ public class MainActivity extends AppCompatActivity {
         if (name.isEmpty() || name.equals(".") || name.equals("..")) {
             name = "antigravity_" + System.currentTimeMillis() + ".bin";
         }
-        return name;
+        return capFileNameLength(name, MAX_FILENAME_CHARS);
     }
 
     @Nullable
@@ -4466,9 +6008,13 @@ public class MainActivity extends AppCompatActivity {
             }
             Matcher mPlain = CD_FILENAME.matcher(cd);
             if (mPlain.find()) {
-                String plain = mPlain.group(1);
-                if (plain != null && !plain.trim().isEmpty()) {
-                    return plain.trim();
+                String quoted = mPlain.group(1);
+                if (quoted != null && !quoted.trim().isEmpty()) {
+                    return quoted.replaceAll("\\\\(.)", "$1").trim();
+                }
+                String unquoted = mPlain.group(2);
+                if (unquoted != null && !unquoted.trim().isEmpty()) {
+                    return unquoted.trim();
                 }
             }
         } catch (Exception ignored) {
@@ -4549,11 +6095,15 @@ public class MainActivity extends AppCompatActivity {
     private void showOfflineOverlay(@NonNull WebRequestError error) {
         if (isFinishing() || isDestroyed()) return;
         loadingOverlay.setVisibility(View.GONE);
+        if (geckoView != null) {
+            geckoView.clearFocus();
+        }
         errorOverlay.setVisibility(View.VISIBLE);
+        errorOverlay.requestFocus();
         hideSoftKeyboard();
         if (error.category == WebRequestError.ERROR_CATEGORY_NETWORK) {
             errorTitleView.setText("No internet connection");
-            errorMessageView.setText("Connect to Wi-Fi or mobile data, then tap Retry to reload Antigravity.");
+            errorMessageView.setText("Connect to Wi-Fi or mobile data — Antigravity will reconnect automatically, or tap Retry.");
         } else {
             errorTitleView.setText("Unable to load Antigravity");
             errorMessageView.setText("Something interrupted the connection. Tap Retry to try again.");
@@ -4561,7 +6111,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void showLockedToast() {
-        long now = System.currentTimeMillis();
+        long now = SystemClock.elapsedRealtime();
         if (now - lastBlockedToastAt < 1800L) return;
         lastBlockedToastAt = now;
         postToast("Locked to Antigravity");

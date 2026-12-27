@@ -8,7 +8,10 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.content.pm.ShortcutInfo;
+import android.content.pm.ShortcutManager;
 import android.graphics.Color;
+import android.graphics.drawable.Icon;
 import android.os.Build;
 import android.os.SystemClock;
 import android.util.Log;
@@ -19,6 +22,8 @@ import androidx.core.app.NotificationManagerCompat;
 import androidx.core.content.ContextCompat;
 import java.io.File;
 import java.lang.ref.WeakReference;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
@@ -42,6 +47,10 @@ public class AntigravityApp extends Application {
     static final String DOWNLOAD_CHANNEL_ID = "antigravity_downloads";
     static final String DOWNLOAD_CHANNEL_NAME = "Antigravity Downloads";
     static final String EXTRA_NOTIFICATION_TAG = BuildConfig.APPLICATION_ID + ".NOTIF_TAG";
+    static final String ACTION_OPEN_ARTIFACTS = BuildConfig.APPLICATION_ID + ".action.OPEN_ARTIFACTS";
+    static final String ACTION_SAVE_CLIPBOARD = BuildConfig.APPLICATION_ID + ".action.SAVE_CLIPBOARD";
+    static final String ACTION_RELOAD = BuildConfig.APPLICATION_ID + ".action.RELOAD";
+    static final String ACTION_LOCK_NOW = BuildConfig.APPLICATION_ID + ".action.LOCK_NOW";
     private static final long UPLOAD_CACHE_MAX_AGE_MS = 24L * 60L * 60L * 1000L;
 
     static final class PendingMediaRequest {
@@ -87,9 +96,14 @@ public class AntigravityApp extends Application {
     private static boolean sInternalActivityPausedOnce = false;
     private static long sInternalFlowStartedAt = 0L;
 
-    // Deferred notification click tag (executed ONLY after unlock!)
+    // Deferred notification click tag & dynamic shortcut action (executed ONLY after unlock!)
     @Nullable
     private static String sPendingNotificationTag = null;
+    @Nullable
+    private static String sPendingShortcutAction = null;
+
+    // Monotonic download notification ID generator (eliminates hashCode() collisions!)
+    private static final AtomicInteger sDownloadNotifId = new AtomicInteger(0x41000000);
 
     // Process-scoped WebNotifications registry (zero MainActivity leaks!)
     private static final Map<String, WebNotification> sActiveNotifications = new ConcurrentHashMap<>();
@@ -124,9 +138,9 @@ public class AntigravityApp extends Application {
         return t;
     });
 
-    // 2-thread background pool for authenticated downloads, cache cleanup & hardware keystore seal check
+    // 4-thread background pool for authenticated downloads, artifact queries, cache cleanup & hardware keystore seal check
     private static final AtomicInteger sBgThreadId = new AtomicInteger(1);
-    private static final ExecutorService sBackgroundExecutor = Executors.newFixedThreadPool(2, r -> {
+    private static final ExecutorService sBackgroundExecutor = Executors.newFixedThreadPool(4, r -> {
         Thread t = new Thread(r, "ag-bg-io-" + sBgThreadId.getAndIncrement());
         t.setDaemon(true);
         return t;
@@ -153,8 +167,66 @@ public class AntigravityApp extends Application {
     public void onCreate() {
         super.onCreate();
         ensureNotificationChannels();
+        registerDynamicShortcuts();
         // Clean stale upload cache (>24h) once on cold start, never mid-session during uploads!
         cleanupStaleUploadCacheAsync();
+    }
+
+    /**
+     * Registers launcher app shortcuts dynamically via ShortcutManager so targetPackage always matches
+     * BuildConfig.APPLICATION_ID (com.antigravity.app) without static XML placeholder issues.
+     */
+    private void registerDynamicShortcuts() {
+        try {
+            ShortcutManager sm = getSystemService(ShortcutManager.class);
+            if (sm == null) return;
+            int max = sm.getMaxShortcutCountPerActivity();
+            if (max <= 0) return;
+
+            List<ShortcutInfo> shortcuts = new ArrayList<>(4);
+            shortcuts.add(
+                new ShortcutInfo.Builder(this, "ag_artifacts")
+                    .setShortLabel("Saved Artifacts")
+                    .setLongLabel("Open Saved Artifacts")
+                    .setIcon(Icon.createWithResource(this, R.drawable.ic_shortcut_artifacts))
+                    .setIntent(new Intent(this, MainActivity.class).setAction(ACTION_OPEN_ARTIFACTS))
+                    .setRank(0)
+                    .build()
+            );
+            shortcuts.add(
+                new ShortcutInfo.Builder(this, "ag_save_clipboard")
+                    .setShortLabel("Save Clipboard")
+                    .setLongLabel("Save Clipboard as Artifact")
+                    .setIcon(Icon.createWithResource(this, R.drawable.ic_shortcut_clipboard))
+                    .setIntent(new Intent(this, MainActivity.class).setAction(ACTION_SAVE_CLIPBOARD))
+                    .setRank(1)
+                    .build()
+            );
+            shortcuts.add(
+                new ShortcutInfo.Builder(this, "ag_reload")
+                    .setShortLabel("Reload")
+                    .setLongLabel("Reload Antigravity")
+                    .setIcon(Icon.createWithResource(this, R.drawable.ic_shortcut_reload))
+                    .setIntent(new Intent(this, MainActivity.class).setAction(ACTION_RELOAD))
+                    .setRank(2)
+                    .build()
+            );
+            shortcuts.add(
+                new ShortcutInfo.Builder(this, "ag_lock_now")
+                    .setShortLabel("Lock Now")
+                    .setLongLabel("Lock Antigravity")
+                    .setIcon(Icon.createWithResource(this, R.drawable.ic_shortcut_lock))
+                    .setIntent(new Intent(this, MainActivity.class).setAction(ACTION_LOCK_NOW))
+                    .setRank(3)
+                    .build()
+            );
+            if (shortcuts.size() > max) {
+                shortcuts = new ArrayList<>(shortcuts.subList(0, max));
+            }
+            sm.setDynamicShortcuts(shortcuts);
+        } catch (Exception ex) {
+            Log.d(TAG, "Dynamic shortcuts registration skipped: " + ex.getMessage());
+        }
     }
 
     void ensureNotificationChannels() {
@@ -371,6 +443,31 @@ public class AntigravityApp extends Application {
         String tag = sPendingNotificationTag;
         sPendingNotificationTag = null;
         return tag;
+    }
+
+    public synchronized void setPendingShortcutAction(@Nullable String action) {
+        sPendingShortcutAction = action;
+    }
+
+    @Nullable
+    public synchronized String peekPendingShortcutAction() {
+        return sPendingShortcutAction;
+    }
+
+    @Nullable
+    public synchronized String consumePendingShortcutAction() {
+        String action = sPendingShortcutAction;
+        sPendingShortcutAction = null;
+        return action;
+    }
+
+    public int nextDownloadNotificationId() {
+        int id = sDownloadNotifId.incrementAndGet();
+        if (id >= 0x70000000 || id < 0x41000000) {
+            sDownloadNotifId.set(0x41000000);
+            id = sDownloadNotifId.incrementAndGet();
+        }
+        return id;
     }
 
     public synchronized GeckoSession getOrCreateSession() {

@@ -2,6 +2,33 @@
 
 All notable changes to Antigravity for Android are documented in this file.
 
+## [1.4.0] - 2026-12-27 (`com.antigravity.app`, `versionCode 4`)
+
+### Added — Direct Artifact Downloads & Zero-Chrome Polish (Zero New Storage Permissions)
+- **Dedicated `Downloads/Antigravity/` Scoped Storage**: Saves all downloaded and exported artifacts into `Downloads/Antigravity/` (`MediaStore.Downloads` on Android 10–16 filtered with `IS_PENDING = 0`, app external `Downloads/Antigravity` via `FileProvider` on Android 8–9) with zero extra storage permissions and extension-preserving MediaStore MIME handling (including `.ts` TypeScript files without `video/mp2ts` misclassification).
+- **1-Tap `"Save file"` in Text-Selection Toolbar (`AntigravitySelectionActionDelegate`)**: Subclassed `BasicSelectionActionDelegate` (wired on main & popup sessions with external search disabled) so highlighting any code, plan, or text artifact offers `"Save file"` directly alongside Copy/Paste (suppressed on password fields).
+- **Native Dark `"Saved Artifacts"` Bottom Sheet & `"Save Artifact"` Dialog**:
+  - Lists all files in `Downloads/Antigravity/` off-UI-thread with color-coded extension badges (`MD`, `JSON`, `PNG`, `PDF`, `PY`, etc.), size & relative timestamp, 1-tap **Open**, per-row **Share** & **Delete**, and a **"+ Clipboard"** header action.
+  - Shared `"Save Artifact"` dialog auto-detects `.json`/`.html`/`.svg`/`.xml`/`.md`/`.py`/`.ts`/`.js`/`.java`/`.csv`/`.txt`, shows byte size & preview snippet, and pre-selects the filename stem for instant renaming.
+  - Compact footer row adds persisted **Keep Screen Awake** toggle (`SharedPreferences`, default `true`), **Reload**, and **Lock Now** with zero permanent browser chrome.
+- **Tappable `"Saved <file> · Open · All"` Dark Bottom Pill & Subtle Haptics**: Auto-hides after `4.5s` (cancelled on lock/destroy), opens or browses saved artifacts in one tap, and provides system-respecting confirm haptic feedback on save & attach.
+- **Dynamic App Shortcuts (`ShortcutManager`)**: Registers *Saved Artifacts*, *Save Clipboard*, *Reload*, and *Lock Now* dynamically in `AntigravityApp.onCreate()`. Non-lock actions queue safely until unlocked (and *Save Clipboard* waits for `hasWindowFocus()` for Android 10–16 clipboard access).
+- **Auto-Reconnect on Network Restore**: Registers `ConnectivityManager.NetworkCallback` (`onStart`/`onStop`) and automatically retries after an `800ms` debounce when validated internet returns while on the offline screen.
+
+### Fixed (12 Bytecode-Verified Bug Fixes)
+- Fixed permanent black screen when returning >60s after an abandoned picker if notification shade/pop-up/split-screen took focus (`onStart` multi-window guard + `onWindowFocusChanged` stranded-flow cleanup recovery).
+- Fixed Attach bottom sheet clipping in landscape/split-screen, stretching on tablets/DeX, and edge-to-edge `WindowInsets` (`<ScrollView>`, `560dp` tablet width cap, edge-to-edge nav-bar insets, `requestApplyInsets`).
+- Added double-tap / multi-touch launch guard across all 4 rows of `showAttachBottomSheet()`.
+- Added `ACTION_VIEW` & `ACTION_SEND` (`*/*`) to `<queries>` and smart `buildOpenArtifactIntent()` (`resolveActivity` → `text/plain` fallback for code/markdown/json/yaml/csv → `ACTION_SEND` chooser fallback).
+- Added explicit camera-denial toast (`"Camera permission required — opening Photos"`) preferring Android Photo Picker when visual media is accepted.
+- Added `focusableInTouchMode` + `geckoView.clearFocus()` / `errorOverlay.requestFocus()` on `error_overlay` and capped download filenames at 140 chars preserving extension.
+- Bumped `sBackgroundExecutor` to 4 daemon threads and switched `showLockedToast()` throttle to monotonic `SystemClock.elapsedRealtime()`.
+- Fixed percent-encoded base64 `data:` URI downloads (`%2B`/`%2F`/`%3D`/`%0A`) via `Uri.decode()` before `Base64InputStream`.
+- Fixed RFC 5987 language-tagged `Content-Disposition` `filename*=` and escaped-quote / semicolon `filename=` regex parsing.
+- Upgraded download engine with `120s` `WebResponse` read-stall timeout, null-body `blob:` fallback via `GeckoWebExecutor` (accepting `statusCode == 0`), and lossless 4 KB stream peek sniffing both binary magic (`PNG`/`JPEG`/`GIF`/`WEBP`/`PDF`/`ZIP`/`GZIP`/`MP4`) and UTF-8 artifact formats (`JSON`/`HTML`/`SVG`/`XML`/`Markdown`/`CSV`/code/text) to eliminate `.bin` / Google CDN hash filenames.
+- Upgraded long-press context menu with `blob:` media support, type-aware `Save image`/`Save video`/`Save audio`, `"Download file"` & `"Share link"` on allowed links, `altText`/`linkText` filename hints, `WebRequest.Builder.referrer(...)`, and `"Saved Artifacts"` quick access.
+- Added a `"Share"` action button on download-complete notifications, monotonic atomic download notification IDs (`nextDownloadNotificationId()`), and post-insert MediaStore `DISPLAY_NAME` query-back for deduplicated names.
+
 ## [1.3.3] - 2026-12-18 (`com.antigravity.app`, `versionCode 3`)
 
 ### Fixed & Improved

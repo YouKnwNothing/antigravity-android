@@ -35,7 +35,8 @@ A focused, privacy-hardened, zero-chrome Android wrapper powered by unmodified *
 - **Native "Attach to Antigravity" Picker & Fast Non-Freezing Uploads**: Dark native bottom sheet offering **Photos & Videos** (Android Photo Picker on API 33+ and backported API 30–32), **Take Photo**, **Record Video**, and **Files & Drive**, with automatic Samsung/Android HEIC/HEIF-to-JPEG transcoding, Google Drive virtual document export (`openTypedAssetFileDescriptor`), magic-byte MIME detection, off-UI-thread streaming, and `webkitdirectory` folder uploads.
 - **Voice Mode & Media**: Full `onMediaPermissionRequest` support for microphone (`RECORD_AUDIO`) and camera (`CAMERA`), plus trusted autoplay audio playback.
 - **Google Passkeys & FIDO2 Security Keys**: Full `GeckoRuntime.ActivityDelegate` wiring for WebAuthn / FIDO2 sign-in sheets.
-- **Authenticated & Client-Side Downloads**: Streams `https://` (with live GeckoView Google session cookies), `blob:`, and `data:` downloads directly into `MediaStore.Downloads` (API 29+) or private Downloads + `FileProvider` (API 26–28), plus long-press **Save image** for both `https://` and `data:` images.
+- **Direct Artifact Downloads & Saved Artifacts Manager (Zero New Permissions)**: Save web downloads (`https://`, `blob:`, `data:`), long-pressed links & media (`Save image`/`video`/`audio`, `Download file`), highlighted text/code (`Save file` directly in Android's text-selection toolbar), or clipboard snippets (`+ Clipboard` / launcher shortcut) straight to **`Downloads/Antigravity/`** with 120s timeout, lossless 4 KB magic-byte/UTF-8 format sniffing, tappable **`Saved <file> · Open · All`** bottom pill, **Share** notification action, and a native dark **Saved Artifacts** bottom sheet (**Open**, **Share**, **Delete**, plus **Keep Screen Awake** toggle, **Reload**, and **Lock Now**).
+- **Auto-Reconnect & Dynamic App Shortcuts**: Automatically reloads when Wi-Fi or mobile data returns on the offline screen (`ConnectivityManager.NetworkCallback`), plus long-press launcher shortcuts (*Saved Artifacts*, *Save Clipboard*, *Reload*, *Lock Now* — strictly gated behind biometric unlock).
 - **Native Dark Dialogs & Controls**: Dark `AlertDialog`, `<select>` with `<optgroup>` headers & disabled states, `DatePickerDialog` / `TimePickerDialog`, Web Share sheet, `Keep Screen Awake`, and smooth tablet / Samsung DeX ergonomics.
 
 ---
@@ -63,10 +64,10 @@ Every permission declared in [`app/src/main/AndroidManifest.xml`](app/src/main/A
 
 Before installing a release APK from GitHub Releases, verify both its file hash and its cryptographic signing certificate:
 
-- **Latest Release File**: `Antigravity-App-v1.3.3-release.apk` (`com.antigravity.app`, `versionCode 3`, `183.15 MB` / `192,043,238` bytes)
+- **Latest Release File**: `Antigravity-App-v1.4.0-release.apk` (`com.antigravity.app`, `versionCode 4`, `183.17 MB` / `192,070,147` bytes)
 - **Expected APK SHA-256**:
   ```text
-  8200637c2b9f01477ac958b1bd6ca2948a0d06a024c88a287a23ec4396fdfe01
+  57e935d61369a45c81dcbb57a705c72d9cb7eb99efd4443b9546fc674bbf0c4b
   ```
 - **Expected Signing Certificate SHA-256** (RSA-4096, v1+v2+v3):
   ```text
@@ -77,18 +78,18 @@ Before installing a release APK from GitHub Releases, verify both its file hash 
 
 **macOS / Linux:**
 ```bash
-sha256sum Antigravity-App-v1.3.3-release.apk
+sha256sum Antigravity-App-v1.4.0-release.apk
 ```
 
 **Windows (PowerShell):**
 ```powershell
-Get-FileHash Antigravity-App-v1.3.3-release.apk -Algorithm SHA256
+Get-FileHash Antigravity-App-v1.4.0-release.apk -Algorithm SHA256
 ```
 
 ### Verify Cryptographic Signature
 
 ```bash
-apksigner verify --verbose --print-certs Antigravity-App-v1.3.3-release.apk
+apksigner verify --verbose --print-certs Antigravity-App-v1.4.0-release.apk
 ```
 
 Confirm `Verifies`, `Number of signers: 1`, and that `Signer #1 certificate SHA-256 digest` matches `a776bfa29c7cb0ac9ae4e0e7bd374cf734985235c0546443cfcfbd7e384184ef`.
